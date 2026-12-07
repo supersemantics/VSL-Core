@@ -83,6 +83,13 @@ Found by generating into the LangGraph starters (Python and Node) and running th
 - Proved on both starters with these changes: the generated examples pass, and so do the starters'
   own tests (15 and 15) with their hand-written gates replaced by generated ones.
 
+### Fixed: no certificate for a broken hash chain
+
+`issue_certificate()` ran the five audit checks but not `verify_integrity()`. Deleting or editing a
+failing entry in the middle of a ledger broke the chain and still produced a certificate. It now returns
+`None` when the chain does not verify. Removing entries from the end leaves a valid chain, so that
+still needs an external checkpoint (`current_checkpoint()`).
+
 ### Dependencies
 
 The runtime package still has none. YAML specs need PyYAML: `pip install

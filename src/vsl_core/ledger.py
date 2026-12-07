@@ -1027,9 +1027,14 @@ class VerbaLedger:
         return LedgerAuditReport(checks_passed=checks_passed, checks_failed=checks_failed, violations=violations)
 
     def issue_certificate(self, *, max_monitor_gap_seconds: float | None = None) -> VerbaCertificate | None:
-        """Returns a VerbaCertificate only if the audit fully passes; never
-        fabricates a certificate for a failed audit.
+        """Returns a VerbaCertificate only if the hash chain verifies and the
+        audit fully passes; never fabricates a certificate otherwise.
+
+        audit() alone does not check the chain: deleting the entry that fails
+        a check would otherwise turn a refusal into a certificate.
         """
+        if not self.verify_integrity():
+            return None
         entries = list(self.store.all_entries())
         report = self.audit(max_monitor_gap_seconds=max_monitor_gap_seconds)
         if not report.all_passed:
