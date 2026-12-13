@@ -2,7 +2,7 @@
 
 What changed in each release, and why. Newest first.
 
-## 0.5.0 (unreleased): governance specs
+## 0.5.0 (2026-12-13, tag `v0.5.0`): governance specs
 
 ### Added: a template for the people who own the rules
 
