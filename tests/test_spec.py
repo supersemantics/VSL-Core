@@ -205,7 +205,7 @@ def test_compile_gate_records_each_decision_with_pure_rules():
     cap = spec.compile_gate(adapter, "refund-cap", ledger=lambda: holder["ledger"],
                             decision_id=lambda c: c["id"], instance_id="run-1")
     asyncio.run(cap({"id": "d1"}))
-    spec.record_action("issue_refund", ledger=holder["ledger"], decision_id="d1")
+    spec.record_action("issue_refund", ledger=holder["ledger"], decision_id="d1", instance_id="run-1")
     (gate, _action) = holder["ledger"].store.all_entries()
     assert gate.payload["primitive_name"] == "refund-cap" and gate.payload["allowed"] is True
     assert holder["ledger"].enforcement("d1") == Enforcement.BEFORE_ACTION
@@ -240,6 +240,42 @@ def test_unknown_decision_point():
     spec = build_spec(EXAMPLE, resolve=example_resolver())
     with pytest.raises(KeyError):
         spec.gates_for("delete_account")
+
+
+@pytest.mark.parametrize("recording", [False, True])
+def test_spec_execution_rejects_non_boolean_rule_results(recording):
+    from vsl_core.conformance.reference_adapter import PlainPythonReferenceAdapter
+
+    async def invalid_rule(_):
+        return "false"
+
+    spec = build_spec(EXAMPLE, resolve=example_resolver(**{"refund_rules:within_cap": invalid_rule}))
+    ledger = VerbaLedger()
+    if recording:
+        gate = spec.compile_gate(PlainPythonReferenceAdapter(), "refund-cap",
+                                 ledger=ledger, decision_id="d")
+        call = gate({})
+    else:
+        call = spec.check_decision("issue_refund", {}, ledger=ledger, decision_id="d")
+    with pytest.raises(TypeError, match="must return a bool"):
+        asyncio.run(call)
+    assert list(ledger.store.all_entries()) == []
+
+
+@pytest.mark.parametrize("mutate,path", [
+    (lambda d: d.update(allowed_states=[42]), "allowed_states[0]"),
+    (lambda d: d["decision_points"][0].update(gated_by=[{}]), "decision_points[0].gated_by[0]"),
+    (lambda d: d["authorities"][0].update(secondary_authorities=42), "authorities[0].secondary_authorities"),
+    (lambda d: d["terminal_states"][0].update(authority={}), "terminal_states[0].authority"),
+    (lambda d: d["clusters"][0].update(cluster_pre_nodes=[42]), "clusters[0].cluster_pre_nodes[0]"),
+    (lambda d: d["pre_nodes"][0]["gamma"].update(threshold=float("nan")), "pre_nodes[0].gamma.threshold"),
+])
+def test_malformed_nested_specs_report_findings_instead_of_crashing(mutate, path):
+    data = example()
+    mutate(data)
+    assert any(f.level == "error" and f.path == path for f in check_spec(data))
+    with pytest.raises(SpecError):
+        build_spec(data, resolve=example_resolver())
 
 
 def test_default_resolver_imports_by_name(monkeypatch):

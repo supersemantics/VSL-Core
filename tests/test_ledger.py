@@ -33,10 +33,12 @@ class FakeImmuDBClient:
     def __init__(self):
         self.values = {}
         self.writes = 0
+        self.reads = 0
         self.fail = False
         self.fail_after_commit = False
 
     def verifiedGet(self, key):
+        self.reads += 1
         if self.fail:
             raise ConnectionError("offline")
         if key not in self.values:
@@ -64,6 +66,65 @@ def test_immudb_dual_write_preserves_identical_entries(tmp_path):
     assert ledger.verify_integrity()
     assert store.sync() == 0
     assert client.writes == 2
+
+
+def test_immudb_incremental_appends_have_bounded_remote_reads(tmp_path):
+    client = FakeImmuDBClient()
+    store = ImmuDBLedgerStore(
+        tmp_path / "ledger.jsonl", ImmuDBConfig(username="writer", password="secret"),
+        client=client, fsync=False,
+    )
+    ledger = VerbaLedger(store)
+    for _ in range(100):
+        ledger.write_monitor(identity_key="agent", drift_detected=False)
+    assert client.reads <= 300
+    assert client.writes == 100
+    before = client.reads
+    ledger.write_monitor(identity_key="agent", drift_detected=False)
+    assert client.reads - before <= 3
+    assert ledger.verify_integrity()
+
+
+def test_immudb_reconciles_after_an_external_local_change(tmp_path):
+    client = FakeImmuDBClient()
+    path = tmp_path / "ledger.jsonl"
+    store = ImmuDBLedgerStore(path, ImmuDBConfig(username="writer", password="secret"), client=client)
+    ledger = VerbaLedger(store)
+    ledger.write_monitor(identity_key="agent", drift_detected=False)
+    VerbaLedger(JsonlLedgerStore(path)).write_monitor(identity_key="offline", drift_detected=False)
+    ledger.write_monitor(identity_key="agent", drift_detected=False)
+    assert len(client.values) == 3
+    assert store.sync() == 0
+
+
+def test_immudb_incremental_append_detects_a_conflicting_remote_tip(tmp_path):
+    client = FakeImmuDBClient()
+    store = ImmuDBLedgerStore(
+        tmp_path / "ledger.jsonl", ImmuDBConfig(username="writer", password="secret"), client=client
+    )
+    ledger = VerbaLedger(store)
+    ledger.write_monitor(identity_key="agent", drift_detected=False)
+    key = next(iter(client.values))
+    client.values[key] = b"conflict"
+    with pytest.raises(ImmuDBSyncError) as caught:
+        ledger.write_monitor(identity_key="agent", drift_detected=False)
+    assert isinstance(caught.value.__cause__, LedgerIntegrityError)
+    assert client.values[key] == b"conflict"
+
+
+def test_immudb_full_sync_still_checks_historical_remote_values(tmp_path):
+    client = FakeImmuDBClient()
+    store = ImmuDBLedgerStore(
+        tmp_path / "ledger.jsonl", ImmuDBConfig(username="writer", password="secret"), client=client
+    )
+    ledger = VerbaLedger(store)
+    for _ in range(3):
+        ledger.write_monitor(identity_key="agent", drift_detected=False)
+    key = next(iter(client.values))
+    client.values[key] = b"historical conflict"
+    with pytest.raises(LedgerIntegrityError, match="conflicts"):
+        store.sync()
+    assert client.values[key] == b"historical conflict"
 
 
 def test_immudb_failure_retains_local_entry_and_restart_syncs(tmp_path):

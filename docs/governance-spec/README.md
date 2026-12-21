@@ -61,6 +61,10 @@ or below 1.0, an operator that makes its drift class worse), `todo` (not
 filled in yet) or `warning` (allowed, check it is what you meant). The exit
 code is non-zero while any error or TODO remains, so `check` can run in CI.
 
+Nested field types and finite numeric values are checked before semantic
+cross-references. Fix structural errors first to see the remaining findings;
+`build_spec` reports them as `SpecError` rather than failing during construction.
+
 ## Build it
 
 ```python
@@ -106,6 +110,14 @@ python -m vsl_core.spec generate vsl-governance.yaml --target typescript --out g
 python -m vsl_core.spec pack replit        # or lovable, base44, agents
 python -m vsl_core.spec pack github --target typescript --out governance
 ```
+
+Python generation safely quotes rule prose, including multiline descriptions,
+backslashes and triple quotes. TypeScript/Deno generation keeps every prose
+line commented and gives same-named functions from different modules distinct,
+deterministic aliases in `rules.ts`; each stub names its original spec reference.
+Repeated references to the same function share one stub. After upgrading,
+regenerate owned files and implement any newly reported aliases in existing
+rule files, which the generator never overwrites.
 
 | Tool | Role | Pack | Generated code runs in |
 |---|---|---|---|

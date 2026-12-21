@@ -27,6 +27,23 @@ def test_robust_gamma_formula():
     assert math.isclose(estimate.robust_gamma(), 1.2 * (1 / 1.1))
 
 
+@pytest.mark.parametrize("field,value", [
+    ("gamma_hat", float("nan")), ("gamma_hat", float("inf")),
+    ("delta_estimation_error", float("nan")), ("delta_estimation_error", float("inf")),
+    ("delta_estimation_error", -2), ("delta_estimation_error", True),
+])
+def test_invalid_gamma_estimates_are_rejected(field, value):
+    kwargs = {"gamma_hat": 2.0, field: value}
+    with pytest.raises(ValueError, match=field):
+        GammaEstimate(**kwargs)
+
+
+@pytest.mark.parametrize("threshold", [float("nan"), float("inf"), 1.0, False])
+def test_invalid_gate_thresholds_are_rejected(threshold):
+    with pytest.raises(ValueError, match="threshold"):
+        GammaEstimate(gamma_hat=2.0).sufficient(threshold)
+
+
 def test_delta_within_the_threshold_allowance_does_not_raise_the_bar():
     # 1.1 already includes a 10% allowance; delta=0.1 must not count it twice.
     # (Before rules version 2026.10 this was denied: 1.15 / 1.1 = 1.045 < 1.1.)

@@ -590,18 +590,22 @@ def _judge_enforcement(records: list[LedgerEntry], primitive_name: str | None) -
     if not gates:
         return Enforcement.AFTER_ACTION if actions and primitive_name is None else Enforcement.NOT_OBSERVED
     if not actions:
-        latest: dict[str, bool] = {}
+        latest: dict[tuple[str, str | None, str], bool] = {}
         for g in gates:
-            latest[g.payload[PRIMITIVE_NAME_KEY]] = g.payload[GATE_ALLOWED_KEY]
+            latest[(g.identity_key, g.instance_id, g.payload[PRIMITIVE_NAME_KEY])] = g.payload[GATE_ALLOWED_KEY]
         # A deny with no action after it held. An allow with no action
         # record can't be judged: the action may have run unrecorded.
         return Enforcement.BEFORE_ACTION if not all(latest.values()) else Enforcement.NOT_OBSERVED
     for action in actions:
-        latest = {}
+        action_gates: dict[str, bool] = {}
         for g in gates:
-            if g.sequence < action.sequence:
-                latest[g.payload[PRIMITIVE_NAME_KEY]] = g.payload[GATE_ALLOWED_KEY]
-        if not latest or not all(latest.values()):
+            if (
+                g.sequence < action.sequence
+                and g.identity_key == action.identity_key
+                and g.instance_id == action.instance_id
+            ):
+                action_gates[g.payload[PRIMITIVE_NAME_KEY]] = g.payload[GATE_ALLOWED_KEY]
+        if not action_gates or not all(action_gates.values()):
             return Enforcement.AFTER_ACTION
     return Enforcement.BEFORE_ACTION
 
@@ -896,8 +900,9 @@ class VerbaLedger:
         Gate records are write_gate_decision() entries and action records
         are write_action() entries, both under `decision_id`. Pass
         `primitive_name` to judge one gate only. For each action record:
-        every gate with a record before it must have allowed in its most
-        recent record, and at least one gate record must come first.
+        every gate for the same identity and instance with a record before
+        it must have allowed in its most recent record, and at least one
+        such gate record must come first.
         """
         records = [e for e in self.store.all_entries() if e.decision_id == decision_id]
         return _judge_enforcement(records, primitive_name)

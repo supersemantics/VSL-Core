@@ -5,8 +5,10 @@ The TypeScript and Deno output was verified against @supersemantics/vsl-core
 the shape of what is generated, without Node or Deno."""
 
 import copy
+import ast
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -50,7 +52,9 @@ def test_examples_must_pin_both_sides():
 def test_malformed_examples_are_errors():
     data = example()
     data["pre_nodes"][0]["examples"] = [{"given": "amount 60", "expect": "yes"}]
-    assert {f.path for f in check_spec(data)} == {"pre_nodes[0].examples[0].given", "pre_nodes[0].examples[0].expect"}
+    assert {f.path for f in check_spec(data)} == {"pre_nodes[0].examples[0].given"}
+    data["pre_nodes"][0]["examples"][0]["given"] = {"amount": 60}
+    assert {f.path for f in check_spec(data)} == {"pre_nodes[0].examples[0].expect"}
 
 
 def test_misspelt_keys_are_errors():
@@ -71,6 +75,50 @@ def test_same_spec_same_files_and_hash_ignores_formatting():
     assert spec_sha256(reformatted) == spec_sha256(data)
     data["invariants"][0]["examples"][0]["given"]["amount"] = 499
     assert spec_sha256(data) != spec_sha256(reformatted)
+
+
+def test_python_generation_preserves_quoted_multiline_prose_as_data():
+    data = example()
+    prose = 'A """quote""", a backslash \\, and a newline:\nprint("not code")'
+    data["specification"]["name"] = prose
+    data["agent"]["identity_key"] = prose
+    data["invariants"][0]["rule_in_plain_language"] = prose
+    assert check_spec(data) == []
+    files = {f.path: f.content for f in generate(data, "python")}
+    for path, content in files.items():
+        compile(content, path, "exec")
+    namespace = {}
+    exec(files["governance_generated.py"], namespace)
+    assert namespace["SPEC"] == data
+    tree = ast.parse(files["refund_rules.py"])
+    rule = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "within_cap")
+    assert prose in ast.get_docstring(rule)
+
+
+@pytest.mark.parametrize("target", ["typescript", "deno"])
+def test_typescript_generation_distinguishes_qualified_rules_and_deduplicates_reuse(target):
+    data = example()
+    data["invariants"][0]["rule"] = "module_a:check"
+    data["invariants"][1]["rule"] = "module_b:check"
+    extra = copy.deepcopy(data["invariants"][0])
+    extra["name"] = "second-cap"
+    data["invariants"].append(extra)
+    files = {f.path: f.content for f in generate(data, target)}
+    exported = re.findall(r"export async function (\w+)\(", files["rules.ts"])
+    assert len(exported) == len(set(exported)) == 4
+    bindings = re.findall(r"rule: \(input\) => rules\.(\w+)\(", files["governance.generated.ts"])
+    assert bindings[0] != bindings[1]
+    assert bindings[0] == bindings[2]
+    assert set(bindings) <= set(exported)
+
+
+def test_typescript_prose_remains_commented_on_every_line():
+    data = example()
+    data["invariants"][0]["rule_in_plain_language"] = "Quote */\nthrow new Error('prose');"
+    files = {f.path: f.content for f in generate(data, "typescript")}
+    for path in ("rules.ts", "governance.generated.ts"):
+        lines = [line for line in files[path].splitlines() if "throw new Error('prose');" in line]
+        assert lines and all(line.lstrip().startswith("//") for line in lines)
 
 
 @pytest.mark.parametrize("target", ["typescript", "deno"])

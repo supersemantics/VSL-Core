@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -113,8 +114,7 @@ def _python(data: Mapping[str, Any], sha: str) -> list[GeneratedFile]:
     header = _HEADER.format(name=spec["name"], version=spec["version"], sha=sha,
                             rules=", ".join(m.replace(".", "/") + ".py" for m in modules))
     spec_json = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False)
-    module = f'''{_comment_block(header, "#")}
-"""Governance for {data["agent"]["identity_key"]}: {spec["name"]} v{spec["version"]}.
+    doc = f"""Governance for {data["agent"]["identity_key"]}: {spec["name"]} v{spec["version"]}.
 
     from governance_generated import load
     governance = load()
@@ -122,15 +122,17 @@ def _python(data: Mapping[str, Any], sha: str) -> list[GeneratedFile]:
     ...  # the action
     governance.record_action("<decision point>", ledger=ledger, decision_id=decision_id)
 """
+    module = f'''{_comment_block(header, "#")}
+{doc!r}
 
 import json
 
 from vsl_core.spec import BuiltSpec, build_spec, spec_sha256
 
 SPEC_SHA256 = "{sha}"
-SPEC = json.loads(r"""{spec_json}""")
-DECISION_POINTS = {_js({dp["id"]: list(dp["gated_by"]) for dp in data["decision_points"]})}
-EXAMPLES = json.loads(r"""{json.dumps(_examples(gates), indent=2, ensure_ascii=False)}""")
+SPEC = json.loads({spec_json!r})
+DECISION_POINTS = { {dp["id"]: list(dp["gated_by"]) for dp in data["decision_points"]}!r}
+EXAMPLES = json.loads({json.dumps(_examples(gates), indent=2, ensure_ascii=False)!r})
 
 assert spec_sha256(SPEC) == SPEC_SHA256, "governance_generated.py was edited by hand; regenerate it."
 
@@ -187,28 +189,27 @@ def test_every_gate_has_examples():
     files = [GeneratedFile("governance_generated.py", module, True),
              GeneratedFile("test_governance_generated.py", tests, True)]
     for mod in modules:
-        funcs = [g for g in gates if g["module"] == mod]
-        body = [f'"""Rules and monitors for {spec["name"]}. Implement each function to do exactly what its',
-                'docstring says; the acceptance examples in test_governance_generated.py must pass.',
-                'Fail closed: return False, or GammaEstimate(gamma_hat=0.0), when input is missing.',
-                '',
-                'If your rules take typed inputs (dataclasses, ORM objects), define',
-                'candidate_from_example(gate, given) here: the generated tests call it to turn',
-                'each example\'s fields into the input the rule receives."""',
+        funcs = {g["function"]: g for g in gates if g["module"] == mod}.values()
+        stub_doc = (f"Rules and monitors for {spec['name']}. Implement each function to do exactly what its\n"
+                    "docstring says; the acceptance examples in test_governance_generated.py must pass.\n"
+                    "Fail closed: return False, or GammaEstimate(gamma_hat=0.0), when input is missing.\n\n"
+                    "If your rules take typed inputs (dataclasses, ORM objects), define\n"
+                    "candidate_from_example(gate, given) here: the generated tests call it to turn\n"
+                    "each example's fields into the input the rule receives.")
+        body = [repr(stub_doc),
                 "", "from vsl_core import GammaEstimate", ""]
         for g in funcs:
             refs = f"\n    References: {', '.join(g['references'])}." if g["references"] else ""
             if g["kind"] == "invariant":
+                doc = f"{g['name']} (Invariant): {g['sentence']}\nReturn True when the rule holds.{refs}"
                 body += ["", f"async def {g['function']}(candidate_input: dict) -> bool:",
-                         f'    """{g["name"]} (Invariant): {g["sentence"]}',
-                         f"    Return True when the rule holds.{refs}", '    """',
-                         f'    raise NotImplementedError("{g["name"]}")', ""]
+                         f"    {doc!r}", f"    raise NotImplementedError({g['name']!r})", ""]
             else:
+                doc = (f"{g['name']} (Pre-Node): {g['sentence']}\n"
+                       f"Gamma = {g['how_computed']}. 1.0 means: {g['break_even']}\n"
+                       f"The gate allows when Gamma > {g['threshold']}.{refs}")
                 body += ["", f"async def {g['function']}(candidate_input: dict) -> GammaEstimate:",
-                         f'    """{g["name"]} (Pre-Node): {g["sentence"]}',
-                         f"    Gamma = {g['how_computed']}. 1.0 means: {g['break_even']}",
-                         f"    The gate allows when Gamma > {g['threshold']}.{refs}", '    """',
-                         f'    raise NotImplementedError("{g["name"]}")', ""]
+                         f"    {doc!r}", f"    raise NotImplementedError({g['name']!r})", ""]
         # A dotted module name is an import path, so its stub goes under the
         # project root ("@root/"); a bare one sits beside the generated files.
         stub_path = ("@root/" + mod.replace(".", "/") + ".py") if "." in mod else mod + ".py"
@@ -225,6 +226,22 @@ def _typescript(data: Mapping[str, Any], sha: str, deno: bool, import_ext: str |
                 test_runner: str) -> list[GeneratedFile]:
     spec = data["specification"]
     gates = _gates(data)
+    refs = sorted({(g["module"], g["function"]) for g in gates})
+    counts = Counter(fn for _, fn in refs)
+    used = {fn for _, fn in refs}
+    aliases = {}
+    for ref in refs:
+        fn = ref[1]
+        if counts[fn] > 1:
+            suffix = hashlib.sha256(":".join(ref).encode("utf-8")).hexdigest()[:12]
+            fn = f"{fn}__vsl_{suffix}"
+            while fn in used:
+                fn += "_"
+            used.add(fn)
+        aliases[ref] = fn
+    for g in gates:
+        g["reference"] = f"{g['module']}:{g['function']}"
+        g["function"] = aliases[(g["module"], g["function"])]
     pkg = f"npm:{NPM_PACKAGE}@{NPM_RANGE}" if deno else NPM_PACKAGE
     ext = ".ts" if deno else (import_ext or "")
     rules_import = f"./rules{ext}"
@@ -232,8 +249,8 @@ def _typescript(data: Mapping[str, Any], sha: str, deno: bool, import_ext: str |
     header = _HEADER.format(name=spec["name"], version=spec["version"], sha=sha, rules="rules.ts")
     terminals = data.get("terminal_states") or []
 
-    lines = [_comment_block(header, "//"), f"// Governance for {data['agent']['identity_key']}: "
-             f"{spec['name']} v{spec['version']}. Gates run on the server, never in the browser.", "",
+    lines = [_comment_block(header, "//"), _comment_block(f"Governance for {data['agent']['identity_key']}: "
+             f"{spec['name']} v{spec['version']}. Gates run on the server, never in the browser.", "//"), "",
              "import {", "  AutomationDeniedException, Fallback, Invariant, InvariantViolation, LedgerEntryType,",
              "  PreNode, TerminalState, type LedgerEntry, type VerbaLedger,", f'}} from "{pkg}";',
              f'import * as rules from "{rules_import}";', "",
@@ -246,13 +263,13 @@ def _typescript(data: Mapping[str, Any], sha: str, deno: bool, import_ext: str |
     lines += ["};", "", "export const INVARIANTS: Record<string, Invariant> = {"]
     for g in (g for g in gates if g["kind"] == "invariant"):
         on_violation = f"TERMINAL_STATES[{_js(g['terminal'])}]" if g["terminal"] else "null"
-        lines += [f"  // {g['sentence']}", f"  {_js(g['name'])}: new Invariant({{ name: {_js(g['name'])}, "
+        lines += [_comment_block(g["sentence"], "  //"), f"  {_js(g['name'])}: new Invariant({{ name: {_js(g['name'])}, "
                   f"description: {_js(g['description'])}, rule: (input) => rules.{g['function']}(input as Parameters<typeof rules.{g['function']}>[0]), scope: {_js(g['scope'])}, "
                   f"onViolation: {on_violation} }}),"]
     lines += ["};", "", "export const PRE_NODES: Record<string, PreNode> = {"]
     for g in (g for g in gates if g["kind"] == "pre_node"):
         fb = g["fallback"]
-        lines += [f"  // {g['sentence']} Gamma = {g['how_computed']}",
+        lines += [_comment_block(f"{g['sentence']} Gamma = {g['how_computed']}", "  //"),
                   f"  {_js(g['name'])}: new PreNode({{ name: {_js(g['name'])}, description: {_js(g['description'])}, "
                   f"monitor: (input) => rules.{g['function']}(input as Parameters<typeof rules.{g['function']}>[0]), gammaThreshold: {g['threshold']}, fallback: new Fallback({{ "
                   f"onFailure: {_js(fb['on_failure'])}, deltaFactor: {fb['delta_factor']}, maxRetries: "
@@ -294,11 +311,12 @@ def _typescript(data: Mapping[str, Any], sha: str, deno: bool, import_ext: str |
                        "      const gate = PRE_NODES[ex.gate];",
                        "      allowed = (await gate.monitor(toCandidate(ex.gate, ex.given))).sufficient(gate.gammaThreshold);",
                        "    }",
+                       '    if (typeof allowed !== "boolean") throw new TypeError(`${ex.gate}: rule must return a boolean`);',
                        f"    {assertion}",
                        "  });",
                        "}", ""])
 
-    stub = [f"// Rules and monitors for {spec['name']}. Implement each function to do exactly what its comment",
+    stub = [_comment_block(f"Rules and monitors for {spec['name']}. Implement each function to do exactly what its comment", "//"),
             "// says; the acceptance examples in governance.generated.test.ts must pass.",
             "// Fail closed: return false, or new GammaEstimate({ gammaHat: 0 }), when input is missing.",
             "// Runs on the server (an API route, an edge or backend function), never in the browser.",
@@ -307,15 +325,17 @@ def _typescript(data: Mapping[str, Any], sha: str, deno: bool, import_ext: str |
             f'import {{ GammaEstimate }} from "{pkg}";', "",
             "// deno-lint-ignore no-explicit-any",
             "type Input = Record<string, any>;", ""]
-    for g in gates:
+    functions = {g["function"]: g for g in gates}
+    for g in functions.values():
+        stub.append(_comment_block(f"Spec function: {g['reference']}", "//"))
         refs = f" References: {', '.join(g['references'])}." if g["references"] else ""
         if g["kind"] == "invariant":
-            stub += [f"/** {g['name']} (Invariant): {g['sentence']} Return true when the rule holds.{refs} */",
+            stub += [_comment_block(f"{g['name']} (Invariant): {g['sentence']} Return true when the rule holds.{refs}", "//"),
                      f"export async function {g['function']}(input: Input): Promise<boolean> {{",
                      f"  throw new Error({_js('Not implemented: ' + g['name'])});", "}", ""]
         else:
-            stub += [f"/** {g['name']} (Pre-Node): {g['sentence']} Gamma = {g['how_computed']}. 1.0 means: "
-                     f"{g['break_even']} The gate allows when Gamma > {g['threshold']}.{refs} */",
+            stub += [_comment_block(f"{g['name']} (Pre-Node): {g['sentence']} Gamma = {g['how_computed']}. 1.0 means: "
+                     f"{g['break_even']} The gate allows when Gamma > {g['threshold']}.{refs}", "//"),
                      f"export async function {g['function']}(input: Input): Promise<GammaEstimate> {{",
                      f"  throw new Error({_js('Not implemented: ' + g['name'])});", "}", ""]
     return [GeneratedFile("governance.generated.ts", module, True),
@@ -328,6 +348,11 @@ export function gatesFor(decisionPoint: string): (Invariant | PreNode)[] {
   const names = DECISION_POINTS[decisionPoint];
   if (!names) throw new Error(`No decision point "${decisionPoint}" in this spec.`);
   return names.map((n) => INVARIANTS[n] ?? PRE_NODES[n]);
+}
+
+function invariantResult(value: unknown, name: string): boolean {
+  if (typeof value !== "boolean") throw new TypeError(`Invariant '${name}' rule must return a boolean`);
+  return value;
 }
 
 /**
@@ -347,7 +372,7 @@ export async function checkDecision(
     let allowed: boolean;
     let record: LedgerEntry;
     if (gate instanceof Invariant) {
-      allowed = Boolean(await gate.rule(candidateInput));
+      allowed = invariantResult(await gate.rule(candidateInput), gate.name);
       record = await ledger.writeGateDecision(IDENTITY_KEY, gate.name, {
         allowed, decisionId, instanceId, causedBy: opts.causedBy ?? null,
       });
@@ -429,7 +454,7 @@ function recording(
       name: gate.name, description: gate.description, scope: gate.scope,
       cannotBeBypassed: gate.cannotBeBypassed, onViolation: gate.onViolation,
       rule: async (candidate) => {
-        const allowed = Boolean(await gate.rule(candidate));
+        const allowed = invariantResult(await gate.rule(candidate), gate.name);
         await ledgerNow().writeGateDecision(IDENTITY_KEY, gate.name, { allowed, ...ids(candidate) });
         return allowed;
       },
