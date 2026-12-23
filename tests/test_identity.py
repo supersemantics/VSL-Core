@@ -48,6 +48,21 @@ def test_cluster_key_encoding_cannot_confuse_embedded_separators():
     assert first.value != second.value
 
 
+@pytest.mark.parametrize("members", [
+    (IdentityKey("a"), IdentityKey("a")),
+    (IdentityKey("a"), IdentityKey(" ")),
+])
+def test_cluster_key_rejects_duplicate_or_empty_identities(members):
+    with pytest.raises(ValueError):
+        ClusterKey.from_constituents(members)
+
+
+def test_cluster_key_rejects_value_not_derived_from_members():
+    members = (IdentityKey("a"), IdentityKey("b"))
+    with pytest.raises(ValueError, match="does not match"):
+        ClusterKey(value="cluster-v2-forged", constituent_keys=members)
+
+
 def test_instance_new_mints_fresh_identity_key():
     instance = Instance.new()
     assert instance.instance_id

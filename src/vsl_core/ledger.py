@@ -45,7 +45,7 @@ GENESIS_HASH: str = "0" * 64
 # leaving a reader to guess from which fields happen to be present. Entries
 # persisted before this field existed load with schema_version=None (see
 # LedgerEntry.from_dict) -- that absence is itself meaningful, not a bug.
-LEDGER_SCHEMA_VERSION: str = "1.0"
+LEDGER_SCHEMA_VERSION: str = "1.1"
 
 
 class LedgerEntryType(str, Enum):
@@ -740,6 +740,11 @@ class VerbaLedger:
         `allowed` that disagrees raises ValueError rather than recording a
         contradiction. For an Invariant (no Gamma), pass `allowed` alone.
 
+        Positive-infinite gamma_hat and robust_gamma are recorded as the
+        JSON string "Infinity", including in memory, under schema 1.1.
+        Finite values remain numbers. Historical payloads are not converted
+        on loading: their original values must be preserved for hash checks.
+
         Every record carries `rules_version` (ASSURANCE_RULES_VERSION) and
         `drift_detected = not allowed`. A denied gate is drift as far as
         audit() is concerned: follow it with the decision's VERIFICATION or
@@ -778,6 +783,9 @@ class VerbaLedger:
                 "gamma_threshold": gamma_threshold,
                 "required_gamma_hat": estimate.required_gamma_hat(gamma_threshold),
             }
+            for name in ("gamma_hat", "robust_gamma"):
+                if gate_fields[name] == float("inf"):
+                    gate_fields[name] = "Infinity"
         elif gamma_threshold is not None:
             raise ValueError(
                 "gamma_threshold was given without an estimate; pass the monitor's "

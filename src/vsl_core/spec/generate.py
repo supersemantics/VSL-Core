@@ -94,6 +94,48 @@ def _examples(gates: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _cluster_callables(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    callables = []
+    for cluster in data.get("clusters") or []:
+        for node in cluster.get("cluster_pre_nodes") or []:
+            for key, kind in (("monitor", "cluster_monitor"), ("intervention", "cluster_intervention")):
+                if node.get(key):
+                    module, _, function = node[key].partition(":")
+                    callables.append({"kind": kind, "name": node["name"], "module": module, "function": function,
+                                      "sentence": node["trigger_description"], "references": [],
+                                      "threshold": node.get("gamma_threshold", ROBUST_GAMMA_DEFAULT_THRESHOLD)})
+        for state in cluster.get("cluster_inadmissible_states") or []:
+            if state.get("detector"):
+                module, _, function = state["detector"].partition(":")
+                callables.append({"kind": "cluster_detector", "name": state["name"], "module": module,
+                                  "function": function, "sentence": state["signature"], "references": []})
+    return callables
+
+
+def _cluster_examples(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    examples = []
+    for ci, cluster in enumerate(data.get("clusters") or []):
+        groups = [("cluster", None, cluster)]
+        groups.extend(("monitor", i, node) for i, node in enumerate(cluster.get("cluster_pre_nodes") or []))
+        groups.extend(("detector", i, state)
+                      for i, state in enumerate(cluster.get("cluster_inadmissible_states") or []))
+        for kind, rule_index, rule in groups:
+            for i, ex in enumerate(rule.get("examples") or []):
+                examples.append({"cluster": cluster["name"], "cluster_index": ci, "kind": kind,
+                                 "rule_index": rule_index, "rule": rule["name"], "index": i,
+                                 "given": ex["given"], "expect": ex["expect"], "note": ex.get("note", "")})
+    return examples
+
+
+def _cluster_decision_examples(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {"decision_point": dp["id"], "index": i, "given": ex["given"], "cluster_states": ex["cluster_states"],
+         "expect": ex["expect"], "note": ex.get("note", "")}
+        for dp in data["decision_points"]
+        for i, ex in enumerate(dp.get("cluster_examples") or [])
+    ]
+
+
 def _js(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
@@ -110,7 +152,22 @@ def _comment_block(text: str, prefix: str) -> str:
 def _python(data: Mapping[str, Any], sha: str) -> list[GeneratedFile]:
     spec = data["specification"]
     gates = _gates(data)
-    modules = sorted({g["module"] for g in gates})
+    cluster_callables = _cluster_callables(data)
+    if cluster_callables:
+        types: dict[tuple[str, str], str] = {}
+        for gate in gates + cluster_callables:
+            kind = gate["kind"]
+            signature = ("bool" if kind in ("invariant", "cluster_detector")
+                         else "gamma" if kind in ("pre_node", "cluster_monitor") else "intervention")
+            ref = (gate["module"], gate["function"])
+            if ref in types and types[ref] != signature:
+                raise ValueError(f"Callable {ref[0]}:{ref[1]} is used with incompatible cluster rule signatures.")
+            types[ref] = signature
+    modules = sorted({g["module"] for g in gates + cluster_callables})
+    cluster_bindings = {dp["id"]: list(dp["cluster_gates"]) for dp in data["decision_points"]
+                        if dp.get("cluster_gates")}
+    cluster_examples = _cluster_examples(data)
+    decision_examples = _cluster_decision_examples(data)
     header = _HEADER.format(name=spec["name"], version=spec["version"], sha=sha,
                             rules=", ".join(m.replace(".", "/") + ".py" for m in modules))
     spec_json = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False)
@@ -122,6 +179,35 @@ def _python(data: Mapping[str, Any], sha: str) -> list[GeneratedFile]:
     ...  # the action
     governance.record_action("<decision point>", ledger=ledger, decision_id=decision_id)
 """
+    if cluster_bindings:
+        doc = f"""Governance for {data["agent"]["identity_key"]}: {spec["name"]} v{spec["version"]}.
+
+    from governance_generated import load
+    governance = load()
+    reservation = await governance.reserve_decision(
+        "<decision point>", request, store=store, reservation_id=reservation_id,
+        cluster_payloads=payloads, aggregate_state=aggregate_state, ledger=ledger, decision_id=decision_id,
+    )
+    ...  # the action
+    action = governance.record_action(
+        "<decision point>", ledger=ledger, decision_id=decision_id,
+        reservation_id=reservation.reservation_id, outcome="succeeded",
+    )
+    await store.record_action_outcome(
+        reservation.reservation_id, outcome="succeeded", ledger_entry_id=action.entry_id,
+    )
+    await store.commit(reservation.reservation_id)
+
+check_decision alone does not reserve capacity or enforce a shared halt.
+Reconcile uncertain actions before committing or releasing a reservation.
+"""
+    cluster_constants = ""
+    if cluster_callables or cluster_bindings or cluster_examples or decision_examples:
+        cluster_constants = (
+            f"\nCLUSTER_DECISION_POINTS = {cluster_bindings!r}\n"
+            f"CLUSTER_EXAMPLES = json.loads({json.dumps(cluster_examples, indent=2, ensure_ascii=False)!r})\n"
+            f"CLUSTER_DECISION_EXAMPLES = json.loads({json.dumps(decision_examples, indent=2, ensure_ascii=False)!r})"
+        )
     module = f'''{_comment_block(header, "#")}
 {doc!r}
 
@@ -132,7 +218,7 @@ from vsl_core.spec import BuiltSpec, build_spec, spec_sha256
 SPEC_SHA256 = "{sha}"
 SPEC = json.loads({spec_json!r})
 DECISION_POINTS = { {dp["id"]: list(dp["gated_by"]) for dp in data["decision_points"]}!r}
-EXAMPLES = json.loads({json.dumps(_examples(gates), indent=2, ensure_ascii=False)!r})
+EXAMPLES = json.loads({json.dumps(_examples(gates), indent=2, ensure_ascii=False)!r}){cluster_constants}
 
 assert spec_sha256(SPEC) == SPEC_SHA256, "governance_generated.py was edited by hand; regenerate it."
 
@@ -186,13 +272,75 @@ def test_every_gate_has_examples():
     gates = set(GOVERNANCE.invariants) | set(GOVERNANCE.pre_nodes)
     assert gates <= {{e["gate"] for e in EXAMPLES}}, "add acceptance examples to the spec for every gate"
 '''
+    if cluster_callables or cluster_bindings or cluster_examples or decision_examples:
+        tests += '''
+
+try:
+    from .governance_generated import CLUSTER_DECISION_EXAMPLES, CLUSTER_DECISION_POINTS, CLUSTER_EXAMPLES
+except ImportError:
+    from governance_generated import CLUSTER_DECISION_EXAMPLES, CLUSTER_DECISION_POINTS, CLUSTER_EXAMPLES
+
+from vsl_core import ClusterGateDenied, ClusterInvariantViolation, GammaEstimate, VerbaLedger
+
+
+@pytest.mark.parametrize(
+    "example", CLUSTER_EXAMPLES,
+    ids=[f"{e['cluster']}:{e['kind']}:{e['rule']}[{e['index']}]-{e['expect']}" for e in CLUSTER_EXAMPLES],
+)
+def test_cluster_acceptance_example(example):
+    cluster = GOVERNANCE.clusters[example["cluster_index"]]
+    state = example["given"]
+    if example["kind"] == "cluster":
+        allowed = asyncio.run(cluster.evaluate(state)).passes
+    elif example["kind"] == "monitor":
+        node = cluster.cluster_pre_nodes[example["rule_index"]]
+        estimate = asyncio.run(node.monitor(state))
+        assert isinstance(estimate, GammaEstimate), f"{node.name}: monitor must return GammaEstimate"
+        allowed = estimate.sufficient(node.gamma_threshold)
+    else:
+        inadmissible = cluster.cluster_inadmissible_states[example["rule_index"]]
+        detected = asyncio.run(inadmissible.detector(state))
+        assert isinstance(detected, bool), f"{inadmissible.name}: detector must return a bool"
+        allowed = not detected
+    assert allowed is (example["expect"] == "allow"), f"{example['rule']}: {example['note']}"
+
+
+@pytest.mark.parametrize(
+    "example", CLUSTER_DECISION_EXAMPLES,
+    ids=[f"{e['decision_point']}[{e['index']}]-{e['expect']}" for e in CLUSTER_DECISION_EXAMPLES],
+)
+def test_cluster_decision_example(example):
+    def check():
+        return asyncio.run(GOVERNANCE.check_decision(
+            example["decision_point"], example["given"], ledger=VerbaLedger(), decision_id="acceptance-example",
+            cluster_states=example["cluster_states"],
+        ))
+
+    if example["expect"] == "allow":
+        check()
+    else:
+        with pytest.raises((ClusterGateDenied, ClusterInvariantViolation)):
+            check()
+
+
+def test_bound_decisions_have_cluster_examples():
+    assert set(CLUSTER_DECISION_POINTS) <= {e["decision_point"] for e in CLUSTER_DECISION_EXAMPLES}, (
+        "add cluster_examples for every cluster-bound decision point"
+    )
+'''
     files = [GeneratedFile("governance_generated.py", module, True),
              GeneratedFile("test_governance_generated.py", tests, True)]
     for mod in modules:
-        funcs = {g["function"]: g for g in gates if g["module"] == mod}.values()
+        funcs = {g["function"]: g for g in gates + cluster_callables if g["module"] == mod}.values()
+        failure_guidance = (
+            "Fail closed: invariants return False, monitors return GammaEstimate(gamma_hat=0.0),\n"
+            "and inadmissible-state detectors return True when input is missing; or raise an error.\n\n"
+            if cluster_callables else
+            "Fail closed: return False, or GammaEstimate(gamma_hat=0.0), when input is missing.\n\n"
+        )
         stub_doc = (f"Rules and monitors for {spec['name']}. Implement each function to do exactly what its\n"
                     "docstring says; the acceptance examples in test_governance_generated.py must pass.\n"
-                    "Fail closed: return False, or GammaEstimate(gamma_hat=0.0), when input is missing.\n\n"
+                    + failure_guidance +
                     "If your rules take typed inputs (dataclasses, ORM objects), define\n"
                     "candidate_from_example(gate, given) here: the generated tests call it to turn\n"
                     "each example's fields into the input the rule receives.")
@@ -200,9 +348,20 @@ def test_every_gate_has_examples():
                 "", "from vsl_core import GammaEstimate", ""]
         for g in funcs:
             refs = f"\n    References: {', '.join(g['references'])}." if g["references"] else ""
-            if g["kind"] == "invariant":
-                doc = f"{g['name']} (Invariant): {g['sentence']}\nReturn True when the rule holds.{refs}"
+            if g["kind"] in ("invariant", "cluster_detector"):
+                result = ("the rule holds" if g["kind"] == "invariant" else "the inadmissible state is detected")
+                label = "Invariant" if g["kind"] == "invariant" else "cluster detector"
+                doc = f"{g['name']} ({label}): {g['sentence']}\nReturn True when {result}.{refs}"
                 body += ["", f"async def {g['function']}(candidate_input: dict) -> bool:",
+                         f"    {doc!r}", f"    raise NotImplementedError({g['name']!r})", ""]
+            elif g["kind"] == "cluster_intervention":
+                doc = f"{g['name']} (cluster intervention): {g['sentence']}\nReturn True when intervention succeeded."
+                body += ["", f"async def {g['function']}(delta_factor: float) -> bool:",
+                         f"    {doc!r}", f"    raise NotImplementedError({g['name']!r})", ""]
+            elif g["kind"] == "cluster_monitor":
+                doc = (f"{g['name']} (cluster monitor): {g['sentence']}\n"
+                       f"Return GammaEstimate; the gate allows when robust Gamma > {g['threshold']}.")
+                body += ["", f"async def {g['function']}(candidate_input: dict) -> GammaEstimate:",
                          f"    {doc!r}", f"    raise NotImplementedError({g['name']!r})", ""]
             else:
                 doc = (f"{g['name']} (Pre-Node): {g['sentence']}\n"
@@ -502,6 +661,21 @@ def generate(data: Mapping[str, Any], target: str, *, import_ext: str | None = N
         raise ValueError("import_ext must be None, '.js' or '.ts'")
     if target not in TARGETS:
         raise ValueError(f"target must be one of {', '.join(TARGETS)}")
+    if target != "python" and any(dp.get("cluster_gates") for dp in data.get("decision_points") or ()):
+        raise ValueError(
+            "Generation does not yet support cluster-bound decision points; "
+            "use build_spec() and check_decision() or compile() directly."
+        )
+    if target != "python" and any(
+        any(node.get("monitor") or node.get("intervention") for node in cluster.get("cluster_pre_nodes") or ())
+        or any(state.get("detector") for state in cluster.get("cluster_inadmissible_states") or ())
+        or cluster.get("examples")
+        for cluster in data.get("clusters") or ()
+    ):
+        raise ValueError(
+            "Generation does not yet support executable cluster rules or examples for this target; "
+            "use build_spec() and Cluster.evaluate() directly."
+        )
     sha = spec_sha256(data)
     if target == "python":
         return _python(data, sha)

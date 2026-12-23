@@ -68,6 +68,221 @@ def test_misspelt_keys_are_errors():
 # --- generate ---------------------------------------------------------------
 
 
+@pytest.mark.parametrize("target", ["typescript", "deno"])
+@pytest.mark.parametrize("kind", ["monitor", "detector"])
+def test_generation_rejects_unsupported_executable_cluster_rules(target, kind):
+    data = example()
+    cluster = data["clusters"][0]
+    if kind == "monitor":
+        cluster["cluster_pre_nodes"][0]["monitor"] = "refund_rules:aggregate_monitor"
+    else:
+        cluster["cluster_inadmissible_states"][0]["detector"] = "refund_rules:aggregate_detector"
+    assert check_spec(data) == []
+    with pytest.raises(ValueError, match="does not yet support executable cluster"):
+        generate(data, target)
+
+
+@pytest.mark.parametrize("target", ["typescript", "deno"])
+def test_generation_rejects_cluster_bound_decisions(target):
+    data = example()
+    data["decision_points"][0]["cluster_gates"] = ["support-refunds-desk"]
+    cluster = data["clusters"][0]
+    cluster["cluster_pre_nodes"] = []
+    cluster["cluster_inadmissible_states"] = []
+    assert check_spec(data) == []
+    with pytest.raises(ValueError, match="does not yet support cluster-bound"):
+        generate(data, target)
+
+
+@pytest.mark.parametrize("target", ["typescript", "deno"])
+@pytest.mark.parametrize("kind", ["intervention", "examples"])
+def test_typescript_generation_does_not_silently_drop_cluster_features(target, kind):
+    data = example()
+    cluster = data["clusters"][0]
+    if kind == "intervention":
+        cluster["cluster_pre_nodes"][0]["intervention"] = "refund_rules:improve"
+    else:
+        cluster["cluster_pre_nodes"] = []
+        cluster["cluster_inadmissible_states"] = []
+        cluster["examples"] = [{"given": {"amount": 1}, "expect": "allow"}]
+    with pytest.raises(ValueError, match="does not yet support executable cluster"):
+        generate(data, target)
+
+
+def test_generate_cli_reports_unsupported_cluster_rules(tmp_path, capsys):
+    data = example()
+    data["clusters"][0]["cluster_pre_nodes"][0]["monitor"] = "refund_rules:aggregate_monitor"
+    path = tmp_path / "spec.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    assert cli(["generate", str(path), "--target", "typescript", "--out", str(tmp_path / "out")]) == 1
+    assert "does not yet support executable cluster" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def cluster_example():
+    data = example()
+    cluster = data["clusters"][0]
+    node = cluster["cluster_pre_nodes"][0]
+    state = cluster["cluster_inadmissible_states"][0]
+    node.update(
+        monitor="cluster_rules:headroom", intervention="cluster_rules:intervene",
+        examples=[{"given": {"gamma": 2.0}, "expect": "allow"}, {"given": {"gamma": 0.9}, "expect": "deny"}],
+    )
+    state.update(
+        detector="cluster_rules:exceeded",
+        examples=[{"given": {"exceeded": False}, "expect": "allow"},
+                  {"given": {"exceeded": True}, "expect": "deny"}],
+    )
+    good = {"amount": 100, "gamma": 2.0, "exceeded": False}
+    bad = {"amount": 100, "gamma": 2.0, "exceeded": True}
+    cluster["examples"] = [{"given": good, "expect": "allow"}, {"given": bad, "expect": "deny"}]
+    data["decision_points"][0]["cluster_gates"] = [cluster["name"]]
+    data["decision_points"][0]["cluster_examples"] = [
+        {"given": {"amount": 20, "customer_history": [100]}, "cluster_states": {cluster["name"]: good},
+         "expect": "allow"},
+        {"given": {"amount": 20, "customer_history": [100]}, "cluster_states": {cluster["name"]: bad},
+         "expect": "deny"},
+    ]
+    return data
+
+
+@pytest.mark.parametrize("change,path", [
+    (lambda data: data["decision_points"][0]["cluster_examples"][0].update(cluster_states={}),
+     "decision_points[0].cluster_examples[0].cluster_states"),
+    (lambda data: data["clusters"][0]["cluster_pre_nodes"][0]["examples"][0].update(expect="yes"),
+     "clusters[0].cluster_pre_nodes[0].examples[0].expect"),
+    (lambda data: data["clusters"][0]["cluster_inadmissible_states"][0].pop("detector"),
+     "clusters[0].cluster_inadmissible_states[0].examples"),
+])
+def test_cluster_acceptance_examples_are_validated(change, path):
+    data = cluster_example()
+    change(data)
+    assert any(f.level == "error" and f.path == path for f in check_spec(data))
+
+
+def test_cluster_examples_match_published_schema():
+    jsonschema = pytest.importorskip("jsonschema")
+    schema_path = ROOT / "docs" / "governance-spec" / "vsl-governance.schema.json"
+    published = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = cluster_example()
+    jsonschema.validate(data, published)
+    data["decision_points"][0]["cluster_examples"][0]["cluster_states"]["support-refunds-desk"] = []
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(data, published)
+
+
+def test_python_cluster_generation_runs_acceptance_examples_and_detects_broken_rules(tmp_path, capsys):
+    data = cluster_example()
+    assert check_spec(data) == []
+    spec = tmp_path / "spec.yaml"
+    spec.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    out = tmp_path / "governance"
+    out.mkdir()
+    (out / "refund_rules.py").write_text((EXAMPLE_DIR / "refund_rules.py").read_text(encoding="utf-8"),
+                                         encoding="utf-8")
+    assert cli(["generate", str(spec), "--target", "python", "--out", str(out)]) == 0
+    stub = out / "cluster_rules.py"
+    assert "async def headroom(" in stub.read_text(encoding="utf-8")
+    assert "async def exceeded(" in stub.read_text(encoding="utf-8")
+    assert "async def intervene(delta_factor: float)" in stub.read_text(encoding="utf-8")
+    assert "detectors return True when input is missing" in stub.read_text(encoding="utf-8")
+    stub.write_text(
+        "from vsl_core import GammaEstimate\n"
+        "async def headroom(state): return GammaEstimate(gamma_hat=state['gamma'])\n"
+        "async def exceeded(state): return state['exceeded']\n"
+        "async def intervene(delta_factor): return True\n", encoding="utf-8",
+    )
+    assert cli(["generate", str(spec), "--target", "python", "--out", str(out), "--check"]) == 0
+    (out / "test_cluster_runtime.py").write_text(
+        "import asyncio\n"
+        "from governance_generated import load, CLUSTER_DECISION_POINTS\n"
+        "from vsl_core import SQLiteClusterReservationStore, VerbaLedger\n"
+        "def test_generated_binding_can_reserve_and_audit(tmp_path):\n"
+        "    async def run():\n"
+        "        built = load()\n"
+        "        assert CLUSTER_DECISION_POINTS['issue_refund'] == ['support-refunds-desk']\n"
+        "        store = SQLiteClusterReservationStore(tmp_path / 'cluster.db')\n"
+        "        async def aggregate(cluster, candidate, existing, proposed):\n"
+        "            return {'amount': 100, 'gamma': 2.0, 'exceeded': False}\n"
+        "        reservation = await built.reserve_decision('issue_refund', {'amount': 20, "
+        "'customer_history': [100]}, store=store, reservation_id='r1', "
+        "cluster_payloads={'support-refunds-desk': 20}, aggregate_state=aggregate, "
+        "ledger=VerbaLedger(), decision_id='d1')\n"
+        "        event, = await store.audit_events(reservation.reservation_id)\n"
+        "        assert event.gate_entry_id and event.decision_id == 'd1'\n"
+        "        await store.commit(reservation.reservation_id)\n"
+        "    asyncio.run(run())\n", encoding="utf-8",
+    )
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+    command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(out)]
+    passed = subprocess.run(command, capture_output=True, text=True, env=env, cwd=tmp_path)
+    assert passed.returncode == 0, passed.stdout + passed.stderr
+    assert "23 passed" in passed.stdout
+    stub.write_text(stub.read_text(encoding="utf-8").replace("return state['exceeded']", "return False"),
+                    encoding="utf-8")
+    failed = subprocess.run(command, capture_output=True, text=True, env=env, cwd=tmp_path)
+    assert failed.returncode == 1 and "deny" in failed.stdout
+    assert "missing:" not in capsys.readouterr().out
+    stub.write_text(stub.read_text(encoding="utf-8").replace("async def exceeded(", "async def other("),
+                    encoding="utf-8")
+    assert cli(["generate", str(spec), "--target", "python", "--out", str(out), "--check"]) == 1
+    assert "missing: exceeded" in capsys.readouterr().out
+
+
+def test_generated_cluster_decisions_require_acceptance_examples(tmp_path):
+    data = cluster_example()
+    del data["decision_points"][0]["cluster_examples"]
+    spec = tmp_path / "spec.yaml"
+    spec.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    out = tmp_path / "governance"
+    out.mkdir()
+    (out / "refund_rules.py").write_text((EXAMPLE_DIR / "refund_rules.py").read_text(encoding="utf-8"),
+                                         encoding="utf-8")
+    (out / "cluster_rules.py").write_text(
+        "from vsl_core import GammaEstimate\n"
+        "async def headroom(state): return GammaEstimate(gamma_hat=state['gamma'])\n"
+        "async def exceeded(state): return state['exceeded']\n"
+        "async def intervene(delta_factor): return True\n", encoding="utf-8",
+    )
+    assert cli(["generate", str(spec), "--target", "python", "--out", str(out)]) == 0
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(out),
+         "-k", "bound_decisions_have_cluster_examples"],
+        capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(ROOT / "src")}, cwd=tmp_path,
+    )
+    assert result.returncode == 1 and "add cluster_examples" in result.stdout
+
+
+def test_generated_cluster_decision_examples_require_cluster_denial(tmp_path):
+    data = cluster_example()
+    data["decision_points"][0]["cluster_examples"][1]["given"]["amount"] = 9999
+    spec = tmp_path / "spec.yaml"
+    spec.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    out = tmp_path / "governance"
+    out.mkdir()
+    (out / "refund_rules.py").write_text((EXAMPLE_DIR / "refund_rules.py").read_text(encoding="utf-8"),
+                                         encoding="utf-8")
+    (out / "cluster_rules.py").write_text(
+        "from vsl_core import GammaEstimate\n"
+        "async def headroom(state): return GammaEstimate(gamma_hat=state['gamma'])\n"
+        "async def exceeded(state): return state['exceeded']\n"
+        "async def intervene(delta_factor): return True\n", encoding="utf-8",
+    )
+    assert cli(["generate", str(spec), "--target", "python", "--out", str(out)]) == 0
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(out)],
+        capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(ROOT / "src")}, cwd=tmp_path,
+    )
+    assert result.returncode == 1 and "InvariantViolation" in result.stdout
+
+
+def test_python_generation_rejects_conflicting_cluster_callable_signatures():
+    data = cluster_example()
+    data["clusters"][0]["cluster_pre_nodes"][0]["monitor"] = data["clusters"][0]["cluster_inadmissible_states"][0]["detector"]
+    with pytest.raises(ValueError, match="incompatible cluster rule signatures"):
+        generate(data, "python")
+
+
 def test_same_spec_same_files_and_hash_ignores_formatting():
     data = example()
     assert generate(data, "python") == generate(copy.deepcopy(data), "python")

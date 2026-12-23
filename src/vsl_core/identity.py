@@ -48,6 +48,25 @@ class ClusterKey:
     value: str
     constituent_keys: tuple[IdentityKey, ...]
 
+    def __post_init__(self) -> None:
+        members = tuple(self.constituent_keys)
+        object.__setattr__(self, "constituent_keys", members)
+        if self.value != self._value_for(members):
+            raise ValueError("ClusterKey value does not match its constituent keys.")
+
+    @staticmethod
+    def _value_for(constituent_keys: tuple[IdentityKey, ...]) -> str:
+        if any(not isinstance(key, IdentityKey) for key in constituent_keys):
+            raise TypeError("ClusterKey constituents must be IdentityKey objects.")
+        values = [key.value for key in constituent_keys]
+        if any(not isinstance(value, str) or not value.strip() for value in values):
+            raise ValueError("ClusterKey constituent identities must be non-empty strings.")
+        if len(set(values)) != len(values):
+            raise ValueError("ClusterKey constituent identities must be unique.")
+        canonical = json.dumps(sorted(values), ensure_ascii=True, separators=(",", ":"))
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return f"cluster-v2-{digest[:16]}"
+
     @classmethod
     def from_constituents(cls, constituent_keys: tuple[IdentityKey, ...]) -> "ClusterKey":
         """Derive a stable composite value from a deterministic hash of
@@ -55,10 +74,8 @@ class ClusterKey:
         always produces the same ClusterKey.value regardless of the order
         they were supplied in.
         """
-        sorted_values = sorted(k.value for k in constituent_keys)
-        canonical = json.dumps(sorted_values, ensure_ascii=True, separators=(",", ":"))
-        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        return cls(value=f"cluster-v2-{digest[:16]}", constituent_keys=tuple(constituent_keys))
+        members = tuple(constituent_keys)
+        return cls(value=cls._value_for(members), constituent_keys=members)
 
 
 @dataclass(frozen=True)

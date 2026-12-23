@@ -2,6 +2,8 @@
 
 import ast
 import inspect
+import json
+import math
 
 import pytest
 
@@ -20,6 +22,7 @@ from vsl_core.ledger import (
     RULES_VERSION_KEY,
     InMemoryLedgerStore,
     JsonlLedgerStore,
+    LedgerEntry,
     LedgerEntryType,
     VerbaLedger,
 )
@@ -151,6 +154,68 @@ def test_records_round_trip_through_a_persistent_store(tmp_path):
     reopened = VerbaLedger(JsonlLedgerStore(path))
     (entry,) = reopened.store.all_entries()
     assert entry.payload[GATE_ALLOWED_KEY] is True
+    assert reopened.verify_integrity()
+
+
+def test_unbounded_headroom_round_trips_as_standard_json(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    ledger = VerbaLedger(JsonlLedgerStore(path))
+    entry = ledger.write_gate_decision(
+        identity_key="robot", primitive_name="speed-headroom",
+        estimate=GammaEstimate(gamma_hat=math.inf, delta_estimation_error=0.2),
+        gamma_threshold=1.1, decision_id="stop",
+        extra_payload={"gamma_hat": 0.0, "robust_gamma": 0.0},
+    )
+    assert entry.payload["gamma_hat"] == entry.payload["robust_gamma"] == "Infinity"
+    assert entry.payload["allowed"] is True
+    assert entry.payload["delta_estimation_error"] == 0.2
+    assert entry.schema_version == "1.1"
+    serialized = json.dumps(entry.to_dict(), allow_nan=False)
+    assert LedgerEntry.from_dict(json.loads(serialized)) == entry
+
+    def reject_constant(value):
+        raise AssertionError(f"Nonstandard JSON constant: {value}")
+
+    persisted = json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_constant)
+    assert persisted["payload"] == entry.payload
+    reopened = VerbaLedger(JsonlLedgerStore(path))
+    assert list(reopened.store.all_entries()) == [entry]
+    assert reopened.verify_integrity()
+    estimate = GammaEstimate(gamma_hat=float(persisted["payload"]["gamma_hat"]),
+                             delta_estimation_error=persisted["payload"]["delta_estimation_error"])
+    assert estimate.sufficient(persisted["payload"]["gamma_threshold"])
+
+
+@pytest.mark.parametrize(("score", "historical_hash"), [
+    (2.0, "c8a299b95babb53548dcb73dac154ce2164039470a11d195a5536563be0482b9"),
+    (math.inf, "3071b4bcde176c0457666e89caeb3cd183cb024c586c86c05a44eed940e53c51"),
+])
+def test_historical_gate_payloads_are_not_rewritten(tmp_path, score, historical_hash):
+    path = tmp_path / "ledger.jsonl"
+    store = JsonlLedgerStore(path)
+    historical = store.append(LedgerEntry(
+        entry_type=LedgerEntryType.MONITOR, identity_key="robot", schema_version="1.0",
+        entry_id="historical", timestamp=1.0,
+        payload={"gamma_hat": score, "robust_gamma": score, "delta_estimation_error": 0.0,
+                 "gamma_threshold": 1.1, "required_gamma_hat": 1.1, "primitive_name": "speed",
+                 "allowed": True, "rules_version": ASSURANCE_RULES_VERSION, "drift_detected": False},
+    ))
+    # Pinned using PR #18's ledger implementation at 1511d719.
+    assert historical.entry_hash == historical_hash
+    original = path.read_bytes()
+    reopened = VerbaLedger(JsonlLedgerStore(path))
+    assert list(reopened.store.all_entries()) == [historical]
+    assert reopened.verify_integrity()
+    assert path.read_bytes() == original
+    reopened.write_gate_decision(
+        identity_key="robot", primitive_name="speed", estimate=GammaEstimate(gamma_hat=math.inf),
+        gamma_threshold=1.1,
+    )
+    assert path.read_bytes().startswith(original)
+    first, second = reopened.store.all_entries()
+    assert first.payload["gamma_hat"] == score
+    assert first.schema_version == "1.0"
+    assert second.payload["gamma_hat"] == "Infinity"
     assert reopened.verify_integrity()
 
 

@@ -28,8 +28,10 @@ def test_robust_gamma_formula():
 
 
 @pytest.mark.parametrize("field,value", [
-    ("gamma_hat", float("nan")), ("gamma_hat", float("inf")),
+    ("gamma_hat", float("nan")), ("gamma_hat", float("-inf")),
+    ("gamma_hat", True), ("gamma_hat", "Infinity"),
     ("delta_estimation_error", float("nan")), ("delta_estimation_error", float("inf")),
+    ("delta_estimation_error", float("-inf")),
     ("delta_estimation_error", -2), ("delta_estimation_error", True),
 ])
 def test_invalid_gamma_estimates_are_rejected(field, value):
@@ -42,6 +44,20 @@ def test_invalid_gamma_estimates_are_rejected(field, value):
 def test_invalid_gate_thresholds_are_rejected(threshold):
     with pytest.raises(ValueError, match="threshold"):
         GammaEstimate(gamma_hat=2.0).sufficient(threshold)
+
+
+@pytest.mark.parametrize("delta", [0.0, 0.2, 1e308])
+@pytest.mark.parametrize("threshold", [1.1, 1.2, 1e308])
+def test_positive_infinity_is_unbounded_headroom(delta, threshold):
+    estimate = GammaEstimate(gamma_hat=math.inf, delta_estimation_error=delta)
+    assert estimate.sufficient(threshold)
+    assert estimate.robust_gamma() == math.inf
+
+
+@pytest.mark.parametrize("threshold", [float("nan"), float("inf"), float("-inf"), 1.0, False])
+def test_unbounded_headroom_does_not_bypass_threshold_validation(threshold):
+    with pytest.raises(ValueError, match="threshold"):
+        GammaEstimate(gamma_hat=math.inf).sufficient(threshold)
 
 
 def test_delta_within_the_threshold_allowance_does_not_raise_the_bar():

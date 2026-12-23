@@ -41,10 +41,11 @@ import re
 from dataclasses import dataclass, field, replace
 from importlib import resources
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Awaitable, Callable, Mapping
 
 from ..catalog.loader import load_drift_classes, load_stabilisation_operators
-from ..cluster import Cluster, ClusterInadmissibleState, ClusterPreNode
+from ..cluster import Cluster, ClusterEvaluation, ClusterInadmissibleState, ClusterPreNode
+from ..cluster_reservations import ClusterReservation, ClusterReservationItem, SQLiteClusterReservationStore
 from ..constructs import (
     AllowedState,
     Fallback,
@@ -54,7 +55,10 @@ from ..constructs import (
     TerminalState,
     _invariant_result,
 )
-from ..exceptions import AutomationDeniedException, InvariantViolation, VSLError
+from ..exceptions import (
+    AutomationDeniedException, ClusterGateDenied, ClusterHalted, ClusterInvariantViolation, InvariantViolation,
+    VSLError,
+)
 from ..governance import GovernanceAuthority, Specification
 from ..identity import ClusterKey, IdentityKey
 from ..ledger import LedgerEntry, LedgerEntryType, VerbaLedger
@@ -228,7 +232,7 @@ CONSTRUCTS: dict[str, dict[str, str]] = {
     "cluster": {
         "title": "Cluster",
         "what": "Several agents governed together, because together they can do what none can alone. A "
-        "cluster has its own Pre-Nodes and Inadmissible States that watch the aggregate.",
+        "cluster can explicitly evaluate aggregate Pre-Nodes, Invariants and Inadmissible States.",
         "vsl_core": "vsl_core.cluster.Cluster(name, cluster_key=ClusterKey.from_constituents(...), "
         "constituents, cluster_inadmissible_states, cluster_pre_nodes, invariants).",
         "when": "Every agent passes its own gates but the group can still breach a limit.",
@@ -411,22 +415,23 @@ class _Checker:
         elif not isinstance(value, str) or not _CALLABLE.match(value):
             self.add("error", f"{path}.{key}", f"{value!r} is not package.module:function.")
 
-    def examples(self, gate: Mapping[str, Any], path: str, status: str) -> None:
+    def examples(self, gate: Mapping[str, Any], path: str, status: str, *, key: str = "examples") -> None:
         """Acceptance examples: the business's own test cases for a gate.
         They become generated tests, so whoever implements the rule (a
         developer or an AI builder) must make them pass."""
-        examples = gate.get("examples")
+        examples = gate.get(key)
+        examples_path = f"{path}.{key}"
         if not examples:
-            self.add("error" if status in ("approved", "active") else "warning", f"{path}.examples",
+            self.add("error" if status in ("approved", "active") else "warning", examples_path,
                      "none: without examples, whoever implements this rule decides what it means. Add at "
                      "least one input that must be allowed and one that must be denied.")
             return
         if not isinstance(examples, list):
-            self.add("error", f"{path}.examples", "must be a list.")
+            self.add("error", examples_path, "must be a list.")
             return
         expects = set()
         for j, ex in enumerate(examples):
-            q = f"{path}.examples[{j}]"
+            q = f"{examples_path}[{j}]"
             if not isinstance(ex, Mapping):
                 self.add("error", q, "must be a mapping with given and expect.")
                 continue
@@ -437,7 +442,7 @@ class _Checker:
             else:
                 expects.add(ex["expect"])
         if len(expects) == 1:
-            self.add("warning", f"{path}.examples", f"every example expects {expects.pop()}: add one that "
+            self.add("warning", examples_path, f"every example expects {expects.pop()}: add one that "
                      "expects the opposite, so the boundary is pinned from both sides.")
 
     def names(self, items: list[Any], path: str, key: str = "name") -> dict[str, tuple[int, Mapping[str, Any]]]:
@@ -471,6 +476,16 @@ class _Checker:
         terminals = self.names(self.section("terminal_states", list), "terminal_states")
         invariants = self.names(self.section("invariants", list), "invariants")
         pre_nodes = self.names(self.section("pre_nodes", list), "pre_nodes")
+        clusters: dict[str, tuple[int, Mapping[str, Any]]] = {}
+        duplicate_clusters: set[str] = set()
+        for i, cluster in enumerate(self.section("clusters", list)):
+            if isinstance(cluster, Mapping):
+                name = cluster.get("name")
+                if isinstance(name, str) and name.strip():
+                    if name in clusters:
+                        duplicate_clusters.add(name)
+                    else:
+                        clusters[name] = (i, cluster)
         for name in set(invariants) & set(pre_nodes):
             self.add("error", "pre_nodes", f"{name!r} is both an Invariant and a Pre-Node; gate names must be unique.")
         gates = {**{n: "invariant" for n in invariants}, **{n: "pre_node" for n in pre_nodes}}
@@ -508,8 +523,8 @@ class _Checker:
             self.text(a, "name", p)
             self.text(a, "escalation_contact", p)
             sla = self.number(a, "response_time_sla_seconds", p)
-            if sla is not None and sla <= 0:
-                self.add("error", f"{p}.response_time_sla_seconds", "must be more than 0.")
+            if sla is not None and (not math.isfinite(sla) or sla <= 0):
+                self.add("error", f"{p}.response_time_sla_seconds", "must be finite and more than 0.")
 
         # terminal states
         for name, (i, t) in terminals.items():
@@ -615,6 +630,45 @@ class _Checker:
                 if g not in gates:
                     self.add("error", f"{p}.gated_by", f"{g!r} is not a name in invariants or pre_nodes.")
                 guarded.add(g)
+            seen_clusters: set[str] = set()
+            for name in dp.get("cluster_gates") or []:
+                path = f"{p}.cluster_gates"
+                if name in seen_clusters:
+                    self.add("error", path, f"cluster {name!r} is listed more than once.")
+                    continue
+                seen_clusters.add(name)
+                if name not in clusters:
+                    self.add("error", path, f"{name!r} is not a name in clusters.")
+                    continue
+                if name in duplicate_clusters:
+                    self.add("error", path, f"cluster name {name!r} is ambiguous.")
+                    continue
+                _, cluster = clusters[name]
+                if agent.get("identity_key") not in (cluster.get("constituents") or []):
+                    self.add("error", path, f"agent identity is not a member of cluster {name!r}.")
+                if f"cluster:{name}" in gates:
+                    self.add("error", path, f"gate name 'cluster:{name}' is reserved for the cluster.")
+                nodes = cluster.get("cluster_pre_nodes") or []
+                states = cluster.get("cluster_inadmissible_states") or []
+                if not (nodes or states or cluster.get("invariants")):
+                    self.add("error", path, f"cluster {name!r} has no rules to evaluate.")
+                if any(not node.get("monitor") for node in nodes):
+                    self.add("error", path, f"cluster {name!r} has a Pre-Node without a monitor.")
+                if any(not state.get("detector") for state in states):
+                    self.add("error", path, f"cluster {name!r} has an inadmissible state without a detector.")
+            if "cluster_examples" in dp:
+                self.examples(dp, p, status, key="cluster_examples")
+                if not seen_clusters:
+                    self.add("error", f"{p}.cluster_examples", "requires at least one cluster gate.")
+                for j, example in enumerate(dp["cluster_examples"] if isinstance(dp["cluster_examples"], list) else []):
+                    if not isinstance(example, Mapping):
+                        continue
+                    states = example.get("cluster_states")
+                    path = f"{p}.cluster_examples[{j}].cluster_states"
+                    if not isinstance(states, Mapping):
+                        self.add("error", path, "must map each bound cluster name to its aggregate state.")
+                    elif set(states) != seen_clusters or any(not isinstance(state, Mapping) for state in states.values()):
+                        self.add("error", path, "must contain exactly the bound clusters, each with a mapping state.")
             if dp.get("records_action", True) is not True:
                 self.add("warning", f"{p}.records_action", "false: without an action record, enforcement() reads "
                          "NOT_OBSERVED and cannot show the gate ran before the action.")
@@ -702,6 +756,27 @@ class _Checker:
             members = c.get("constituents") or []
             if not isinstance(members, list) or len(members) < 2:
                 self.add("error", f"{p}.constituents", "a cluster needs at least two agents' identity keys.")
+            if isinstance(members, list):
+                seen_members: set[str] = set()
+                for j, member in enumerate(members):
+                    if not member.strip():
+                        self.add("error", f"{p}.constituents[{j}]", "identity key must not be empty.")
+                    elif member in seen_members:
+                        self.add("error", f"{p}.constituents[{j}]", "identity keys must be unique.")
+                    seen_members.add(member)
+            revision = c.get("membership_revision", 1)
+            predecessor = c.get("predecessor_cluster_key")
+            if type(revision) is not int or revision < 1:
+                self.add("error", f"{p}.membership_revision", "must be a positive integer.")
+            elif revision == 1 and predecessor is not None:
+                self.add("error", f"{p}.predecessor_cluster_key", "revision 1 cannot have a predecessor.")
+            elif revision > 1:
+                if not isinstance(predecessor, str) or not predecessor.strip():
+                    self.add("error", f"{p}.predecessor_cluster_key", "required after revision 1.")
+                elif (isinstance(members, list) and len(members) >= 2
+                      and all(member.strip() for member in members) and len(set(members)) == len(members)
+                      and predecessor == ClusterKey.from_constituents(tuple(IdentityKey(m) for m in members)).value):
+                    self.add("error", f"{p}.predecessor_cluster_key", "must differ from the current cluster key.")
             for j, cpn in enumerate(c.get("cluster_pre_nodes") or []):
                 q = f"{p}.cluster_pre_nodes[{j}]"
                 self.text(cpn, "name", q)
@@ -710,13 +785,46 @@ class _Checker:
                 if auth not in authorities:
                     self.add("error", f"{q}.authority", f"{auth!r} is not an id in authorities.")
                 self.callable_ref(cpn, "intervention", q, required=False)
+                self.callable_ref(cpn, "monitor", q, required=False)
+                if "examples" in cpn:
+                    self.examples(cpn, q, status)
+                    if not cpn.get("monitor"):
+                        self.add("error", f"{q}.examples", "examples require an executable monitor.")
+                fb = cpn.get("fallback") or {}
+                if fb.get("on_failure", "INCREASE_DELTA") not in FALLBACK_ON_FAILURE:
+                    self.add("error", f"{q}.fallback.on_failure",
+                             f"must be one of {', '.join(FALLBACK_ON_FAILURE)}.")
+                factor = self.number(fb, "delta_factor", f"{q}.fallback", default=1.5)
+                if factor is not None and (not math.isfinite(factor) or factor <= 0):
+                    self.add("error", f"{q}.fallback.delta_factor", "must be finite and more than 0.")
+                retries = fb.get("max_retries", 3)
+                if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+                    self.add("error", f"{q}.fallback.max_retries", "must be a whole number, 0 or more.")
+                if fb.get("on_max_retries", "AUTOMATION_DENIED") != "AUTOMATION_DENIED":
+                    self.add("error", f"{q}.fallback.on_max_retries", "must be AUTOMATION_DENIED.")
+                threshold = self.number(cpn, "gamma_threshold", q, default=ROBUST_GAMMA_DEFAULT_THRESHOLD)
+                if threshold is not None and threshold <= 1:
+                    self.add("error", f"{q}.gamma_threshold", "must be greater than 1.")
             for j, cis in enumerate(c.get("cluster_inadmissible_states") or []):
                 q = f"{p}.cluster_inadmissible_states[{j}]"
                 for key in ("name", "description", "signature"):
                     self.text(cis, key, q)
+                self.callable_ref(cis, "detector", q, required=False)
+                if "examples" in cis:
+                    self.examples(cis, q, status)
+                    if not cis.get("detector"):
+                        self.add("error", f"{q}.examples", "examples require an executable detector.")
             for name in c.get("invariants") or []:
                 if name not in invariants:
                     self.add("error", f"{p}.invariants", f"{name!r} is not a name in invariants.")
+            if "examples" in c:
+                self.examples(c, p, status)
+                nodes = c.get("cluster_pre_nodes") or []
+                states = c.get("cluster_inadmissible_states") or []
+                if (not (nodes or states or c.get("invariants"))
+                        or any(not node.get("monitor") for node in nodes)
+                        or any(not state.get("detector") for state in states)):
+                    self.add("error", f"{p}.examples", "examples require executable cluster rules.")
 
         # ledger
         ledger = self.section("ledger", dict)
@@ -836,6 +944,11 @@ def _structure_findings(value: Any, node: Mapping[str, Any], path: str):
 # ---------------------------------------------------------------------------
 
 Resolver = Callable[[str], Callable[..., Any]]
+ClusterStateProvider = Callable[[Cluster, Any], Awaitable[Any]]
+
+
+class _ClusterDecisionDenied(ClusterGateDenied):
+    pass
 
 
 def _import_resolver(ref: str) -> Callable[..., Any]:
@@ -847,11 +960,10 @@ def _import_resolver(ref: str) -> Callable[..., Any]:
 class BuiltSpec:
     """A checked spec as vsl_core objects.
 
-    `gates_for(decision_point_id)` gives the Invariants and Pre-Nodes to
-    compile and call, in order, before that action; `terminal_for_gate`
-    says which Terminal State a denied Pre-Node leads to, when the spec
-    names one (`on_denied`), so the code catching AutomationDeniedException
-    can record the right one.
+    `check_decision()` runs a complete decision's individual and bound cluster
+    gates. `compile()` returns them as ordered named callables, and
+    `compile_decision()` combines them for a single framework hook.
+    `gates_for()` and `compile_gate()` are for unbound individual gates only.
     """
 
     data: dict[str, Any]
@@ -866,11 +978,36 @@ class BuiltSpec:
     clusters: tuple[Cluster, ...]
     decision_points: dict[str, tuple[str, ...]]
     terminal_for_gate: dict[str, str] = field(default_factory=dict)
+    cluster_decision_points: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    _authority_snapshot: tuple[tuple[str, GovernanceAuthority], ...] = field(default=(), repr=False, compare=False)
+    _terminal_authority_snapshot: tuple[tuple[str, GovernanceAuthority], ...] = field(
+        default=(), repr=False, compare=False
+    )
+    _cluster_node_authority_snapshot: tuple[tuple[str, str, GovernanceAuthority], ...] = field(
+        default=(), repr=False, compare=False
+    )
 
     def gates_for(self, decision_point: str) -> list[Invariant | PreNode]:
+        """Return individual gates only for a decision without cluster bindings."""
+        gates = self._individual_gates_for(decision_point)
+        if self.cluster_decision_points.get(decision_point):
+            raise ValueError("This decision has cluster gates; use compile() or check_decision() instead.")
+        return gates
+
+    def _individual_gates_for(self, decision_point: str) -> list[Invariant | PreNode]:
         if decision_point not in self.decision_points:
             raise KeyError(f"No decision point {decision_point!r} in spec {self.specification.name!r}.")
         return [self.invariants.get(g) or self.pre_nodes[g] for g in self.decision_points[decision_point]]
+
+    def clusters_for(self, decision_point: str) -> list[Cluster]:
+        """Return the clusters explicitly bound to a decision point."""
+        if decision_point not in self.decision_points:
+            raise KeyError(f"No decision point {decision_point!r} in spec {self.specification.name!r}.")
+        by_name = {cluster.name: cluster for cluster in self.clusters}
+        result = [by_name[name] for name in self.cluster_decision_points.get(decision_point, ())]
+        for cluster in result:
+            cluster.require_constituent(self.identity_key)
+        return result
 
     def compile(
         self,
@@ -880,6 +1017,7 @@ class BuiltSpec:
         ledger: VerbaLedger | Callable[[], VerbaLedger] | None = None,
         decision_id: str | Callable[[Any], str] | None = None,
         instance_id: str | Callable[[Any], str | None] | None = None,
+        cluster_state_provider: ClusterStateProvider | None = None,
     ) -> list[tuple[str, Callable[[Any], Any]]]:
         """(gate name, compiled gate) for each gate of a decision point, using
         any conformant adapter (a framework adapter such as vsl-langgraph's,
@@ -893,12 +1031,31 @@ class BuiltSpec:
         `decision_id` (required with `ledger`) and `instance_id` may be
         values or functions of the gate's candidate input. Recording a
         denial's Terminal State stays with the code that catches it.
+
+        A cluster-bound decision also needs an async cluster_state_provider
+        called with (cluster, candidate_input). It must return the aggregate
+        state for that cluster, or None when unavailable. The returned list
+        includes all cluster gates after the individual gates; the caller must
+        run every gate in order. Use compile_decision() for a single callable.
         """
-        return [
-            (gate.name, self.compile_gate(adapter, gate.name, ledger=ledger, decision_id=decision_id,
-                                          instance_id=instance_id))
-            for gate in self.gates_for(decision_point)
+        clusters = self.clusters_for(decision_point)
+        if cluster_state_provider is not None and not callable(cluster_state_provider):
+            raise TypeError("cluster_state_provider must be callable.")
+        if clusters and cluster_state_provider is None:
+            raise ValueError("A decision with cluster gates needs an async cluster_state_provider.")
+        result = [
+            (gate.name, self._compile_gate(adapter, gate.name, ledger=ledger, decision_id=decision_id,
+                                           instance_id=instance_id))
+            for gate in self._individual_gates_for(decision_point)
         ]
+        if cluster_state_provider is not None:
+            result.extend(
+                (f"cluster:{cluster.name}", self._compile_cluster_gate(
+                    cluster, cluster_state_provider, ledger=ledger, decision_id=decision_id, instance_id=instance_id
+                ))
+                for cluster in clusters
+            )
+        return result
 
     def compile_gate(
         self,
@@ -911,7 +1068,45 @@ class BuiltSpec:
     ) -> Callable[[Any], Any]:
         """One gate, by name, compiled by `adapter`: for a framework where each
         gate is its own node or middleware (a LangGraph gate node shared by
-        several actions). Recording works as in compile()."""
+        several actions). Recording works as in compile(). A gate used by a
+        cluster-bound decision cannot be compiled alone: compile the complete
+        decision instead."""
+        if any(self.cluster_decision_points.get(point) and gate_name in names
+               for point, names in self.decision_points.items()):
+            raise ValueError(
+                f"Gate {gate_name!r} guards a decision with cluster gates; use compile() for the whole decision."
+            )
+        return self._compile_gate(adapter, gate_name, ledger=ledger, decision_id=decision_id, instance_id=instance_id)
+
+    def compile_decision(
+        self,
+        adapter: Any,
+        decision_point: str,
+        *,
+        ledger: VerbaLedger | Callable[[], VerbaLedger] | None = None,
+        decision_id: str | Callable[[Any], str] | None = None,
+        instance_id: str | Callable[[Any], str | None] | None = None,
+        cluster_state_provider: ClusterStateProvider | None = None,
+    ) -> Callable[[Any], Awaitable[None]]:
+        """Compile a whole decision into one gate for single-gate framework hooks."""
+        gates = self.compile(adapter, decision_point, ledger=ledger, decision_id=decision_id,
+                             instance_id=instance_id, cluster_state_provider=cluster_state_provider)
+
+        async def gate(candidate: Any) -> None:
+            for _, compiled in gates:
+                await compiled(candidate)
+
+        return gate
+
+    def _compile_gate(
+        self,
+        adapter: Any,
+        gate_name: str,
+        *,
+        ledger: VerbaLedger | Callable[[], VerbaLedger] | None,
+        decision_id: str | Callable[[Any], str] | None,
+        instance_id: str | Callable[[Any], str | None] | None,
+    ) -> Callable[[Any], Any]:
         gate = self.invariants.get(gate_name) or self.pre_nodes.get(gate_name)
         if gate is None:
             raise KeyError(f"No gate {gate_name!r} in spec {self.specification.name!r}.")
@@ -956,6 +1151,113 @@ class BuiltSpec:
 
         return replace(gate, monitor=monitor)
 
+    def _cluster_record(
+        self, ledger: VerbaLedger, cluster: Cluster, report: ClusterEvaluation | None, *,
+        decision_id: str, instance_id: str | None, caused_by: str | None = None,
+        reservation_id: str | None = None, decision_point: str | None = None,
+    ) -> LedgerEntry:
+        details: dict[str, Any] = {
+            "cluster_name": cluster.name,
+            "membership_revision": cluster.membership_revision,
+        }
+        if reservation_id is not None:
+            details["reservation_id"] = reservation_id
+            details["decision_point"] = decision_point
+        if report is None:
+            details["cluster_state_error"] = "unavailable"
+        else:
+            details["cluster_pre_nodes"] = [
+                {"name": result.name, "satisfied": result.satisfied,
+                 "gamma_hat": result.estimate.gamma_hat,
+                 "delta_estimation_error": result.estimate.delta_estimation_error,
+                 "robust_gamma": result.estimate.robust_gamma(), "gamma_threshold": result.gamma_threshold,
+                 "required_gamma_hat": result.estimate.required_gamma_hat(result.gamma_threshold)}
+                for result in report.pre_nodes
+            ]
+            details["cluster_invariants"] = [{"name": result.name, "holds": result.holds}
+                                              for result in report.invariants]
+            details["cluster_inadmissible_states"] = [{"name": result.name, "detected": result.detected}
+                                                       for result in report.inadmissible_states]
+        return ledger.write_gate_decision(
+            identity_key=self.identity_key.value, primitive_name=f"cluster:{cluster.name}",
+            allowed=report.passes if report is not None else False, cluster_key=cluster.cluster_key.value,
+            decision_id=decision_id, instance_id=instance_id, caused_by=caused_by, extra_payload=details,
+        )
+
+    def _cluster_denial(
+        self, cluster: Cluster, report: ClusterEvaluation | None, instance_id: str | None,
+    ) -> AutomationDeniedException:
+        if report is None:
+            return _ClusterDecisionDenied(
+                reason=f"Cluster {cluster.name!r} aggregate state is unavailable",
+                identity_key=self.identity_key.value, instance_id=instance_id, cluster_name=cluster.name,
+                state_unavailable=True,
+            )
+        for result in report.invariants:
+            if not result.holds:
+                invariant = next(inv for inv in cluster.invariants if inv.name == result.name)
+                return self._cluster_invariant_denial(cluster, invariant, instance_id)
+        failed = ([result.name for result in report.pre_nodes if not result.satisfied]
+                  + [result.name for result in report.inadmissible_states if result.detected])
+        return _ClusterDecisionDenied(
+            reason=f"Cluster {cluster.name!r} checks failed: {', '.join(failed)}",
+            identity_key=self.identity_key.value, instance_id=instance_id, cluster_name=cluster.name,
+            failed_pre_nodes=tuple(result.name for result in report.pre_nodes if not result.satisfied),
+            detected_states=tuple(result.name for result in report.inadmissible_states if result.detected),
+        )
+
+    def _cluster_invariant_denial(
+        self, cluster: Cluster, invariant: Invariant, instance_id: str | None,
+    ) -> ClusterInvariantViolation:
+        terminal = invariant.on_violation.name if invariant.on_violation else None
+        reason = f"Cluster {cluster.name!r} invariant {invariant.name!r} violated"
+        if terminal:
+            reason += f" -- entering terminal state '{terminal}'"
+        return ClusterInvariantViolation(
+            reason=reason, identity_key=self.identity_key.value, instance_id=instance_id,
+            invariant_name=invariant.name, terminal_state_name=terminal, cluster_name=cluster.name,
+        )
+
+    def _record_cluster_block(
+        self, ledger: VerbaLedger, cluster: Cluster, record: LedgerEntry,
+        denial: AutomationDeniedException, *, decision_point: str, decision_id: str, instance_id: str | None,
+    ) -> None:
+        blocked = ledger.write(
+            LedgerEntryType.PRE_NODE, identity_key=self.identity_key.value, cluster_key=cluster.cluster_key.value,
+            instance_id=instance_id, decision_id=decision_id, caused_by=record.entry_id,
+            payload={"intervention": "blocked", "primitive_name": f"cluster:{cluster.name}",
+                     "decision_point": decision_point, "reason": denial.reason},
+        )
+        if isinstance(denial, InvariantViolation) and denial.terminal_state_name:
+            ledger.write(
+                LedgerEntryType.TERMINAL, identity_key=self.identity_key.value, cluster_key=cluster.cluster_key.value,
+                instance_id=instance_id, decision_id=decision_id, caused_by=blocked.entry_id,
+                payload={"terminal_state": denial.terminal_state_name, "primitive_name": f"cluster:{cluster.name}",
+                         "decision_point": decision_point, "outcome": "denied"},
+            )
+
+    def _compile_cluster_gate(
+        self, cluster: Cluster, provider: ClusterStateProvider, *,
+        ledger: VerbaLedger | Callable[[], VerbaLedger] | None,
+        decision_id: str | Callable[[Any], str] | None,
+        instance_id: str | Callable[[Any], str | None] | None,
+    ) -> Callable[[Any], Awaitable[None]]:
+        async def gate(candidate: Any) -> None:
+            state = await provider(cluster, candidate)
+            report = await cluster.evaluate(state) if state is not None else None
+            current_instance = instance_id(candidate) if callable(instance_id) else instance_id
+            if ledger is not None:
+                if decision_id is None:
+                    raise ValueError("Recording needs decision_id.")
+                current_decision = decision_id(candidate) if callable(decision_id) else decision_id
+                current_ledger = ledger if isinstance(ledger, VerbaLedger) else ledger()
+                self._cluster_record(current_ledger, cluster, report, decision_id=current_decision,
+                                     instance_id=current_instance)
+            if report is None or not report.passes:
+                raise self._cluster_denial(cluster, report, current_instance)
+
+        return gate
+
     async def check_decision(
         self,
         decision_point: str,
@@ -965,6 +1267,10 @@ class BuiltSpec:
         decision_id: str,
         instance_id: str | None = None,
         caused_by: str | None = None,
+        cluster_states: Mapping[str, Any] | None = None,
+        _on_cluster_invariant: Callable[[Cluster, ClusterInvariantViolation], Awaitable[None]] | None = None,
+        _on_cluster_error: Callable[[Cluster, Exception], Awaitable[None]] | None = None,
+        _reservation_id: str | None = None,
     ) -> list[LedgerEntry]:
         """Run a decision point's gates in order, immediately before the
         action, and record each one. Returns the gate records if every gate
@@ -983,15 +1289,45 @@ class BuiltSpec:
         After the action runs, call record_action() with the same decision_id.
         `caused_by` links the first gate record to a handover, when this agent
         is acting on another agent's output.
+
+        For cluster-bound decisions, provide cluster_states keyed by cluster
+        name. Missing or None state is recorded and denied; rule errors
+        propagate. Each cluster runs after the individual gates and is
+        recorded as one cluster-scoped gate decision. The caller must not run
+        the action after any exception.
         """
+        clusters = self.clusters_for(decision_point)
+        if cluster_states is not None and not isinstance(cluster_states, Mapping):
+            raise TypeError("cluster_states must be a mapping from cluster names to aggregate state.")
+        resolved_states: list[tuple[Cluster, Any]] = []
+        for cluster in clusters:
+            state = cluster_states.get(cluster.name) if cluster_states is not None else None
+            if state is None:
+                denial = self._cluster_denial(cluster, None, instance_id)
+                try:
+                    record = self._cluster_record(ledger, cluster, None, decision_id=decision_id,
+                                                  instance_id=instance_id, caused_by=caused_by,
+                                                  reservation_id=_reservation_id, decision_point=decision_point)
+                    self._record_cluster_block(ledger, cluster, record, denial, decision_point=decision_point,
+                                               decision_id=decision_id, instance_id=instance_id)
+                except Exception as error:
+                    if _on_cluster_error is not None:
+                        await _on_cluster_error(cluster, error)
+                    raise
+                raise denial
+            resolved_states.append((cluster, state))
+
         identity = self.identity_key.value
         records: list[LedgerEntry] = []
-        for gate in self.gates_for(decision_point):
+        audit_details = ({"reservation_id": _reservation_id, "decision_point": decision_point}
+                         if _reservation_id is not None else None)
+        for gate in self._individual_gates_for(decision_point):
             if isinstance(gate, Invariant):
                 allowed = _invariant_result(await gate.rule(candidate_input), gate.name)
                 record = ledger.write_gate_decision(
                     identity_key=identity, primitive_name=gate.name, allowed=allowed,
                     decision_id=decision_id, instance_id=instance_id, caused_by=caused_by,
+                    extra_payload=audit_details,
                 )
             else:
                 estimate = await gate.monitor(candidate_input)
@@ -1000,6 +1336,7 @@ class BuiltSpec:
                     identity_key=identity, primitive_name=gate.name, estimate=estimate,
                     gamma_threshold=gate.gamma_threshold, decision_id=decision_id,
                     instance_id=instance_id, caused_by=caused_by,
+                    extra_payload=audit_details,
                 )
             records.append(record)
             if allowed:
@@ -1025,17 +1362,244 @@ class BuiltSpec:
                 raise InvariantViolation(reason=reason, identity_key=identity, instance_id=instance_id,
                                          invariant_name=gate.name, terminal_state_name=terminal)
             raise AutomationDeniedException(reason=reason, identity_key=identity, instance_id=instance_id)
+        for cluster, state in resolved_states:
+            async def on_invariant_violation(invariant: Invariant) -> None:
+                if _on_cluster_invariant is not None:
+                    await _on_cluster_invariant(
+                        cluster, self._cluster_invariant_denial(cluster, invariant, instance_id)
+                    )
+
+            try:
+                if _on_cluster_invariant is None:
+                    report = await cluster.evaluate(state)
+                else:
+                    report = await cluster.evaluate(state, _on_invariant_violation=on_invariant_violation)
+            except Exception as error:
+                if _on_cluster_error is not None:
+                    await _on_cluster_error(cluster, error)
+                raise
+            denial = self._cluster_denial(cluster, report, instance_id) if not report.passes else None
+            try:
+                record = self._cluster_record(ledger, cluster, report, decision_id=decision_id,
+                                              instance_id=instance_id, caused_by=caused_by,
+                                              reservation_id=_reservation_id, decision_point=decision_point)
+                records.append(record)
+                if denial is not None:
+                    self._record_cluster_block(ledger, cluster, record, denial, decision_point=decision_point,
+                                               decision_id=decision_id, instance_id=instance_id)
+            except Exception as error:
+                if _on_cluster_error is not None:
+                    await _on_cluster_error(cluster, error)
+                raise
+            if denial is not None:
+                raise denial
         return records
 
+    async def reserve_decision(
+        self,
+        decision_point: str,
+        candidate_input: Any,
+        *,
+        store: SQLiteClusterReservationStore,
+        reservation_id: str,
+        cluster_payloads: Mapping[str, Any],
+        aggregate_state: Callable[[Cluster, Any, tuple[ClusterReservationItem, ...], Any], Awaitable[Any]],
+        ledger: VerbaLedger,
+        decision_id: str,
+        instance_id: str | None = None,
+        caused_by: str | None = None,
+        recovery_authorities: Mapping[str, str] | None = None,
+        enable_interventions: bool = False,
+    ) -> ClusterReservation:
+        """Check a decision and atomically reserve all its bound clusters.
+
+        ``aggregate_state`` receives the cluster, candidate, existing reserved
+        and committed items, and this action's proposed payload. It must include
+        all capacity-consuming items and the proposal in the state it returns.
+        Checks and ledger records can repeat under contention. Cluster
+        invariant failures durably halt the cluster; failures enqueue an
+        escalation. Explicitly enabled Pre-Node interventions are bounded by
+        their fallback and recheck a fresh snapshot. After success, the
+        application must commit or explicitly release the reservation.
+        """
+        clusters = self.clusters_for(decision_point)
+        if not clusters:
+            raise ValueError("A reservation requires a cluster-bound decision.")
+        if not callable(aggregate_state):
+            raise TypeError("aggregate_state must be callable.")
+        if not isinstance(decision_id, str) or not decision_id.strip():
+            raise ValueError("decision_id must be a non-empty string.")
+        if not isinstance(enable_interventions, bool):
+            raise TypeError("enable_interventions must be a bool.")
+        if recovery_authorities is not None and not isinstance(recovery_authorities, Mapping):
+            raise TypeError("recovery_authorities must map cluster names to authority IDs.")
+        recovery_authorities = recovery_authorities or {}
+        if set(recovery_authorities) - {cluster.name for cluster in clusters}:
+            raise ValueError("recovery_authorities contains an unbound cluster.")
+        approved_authorities = dict(self._authority_snapshot)
+        for authority_id in recovery_authorities.values():
+            if not isinstance(authority_id, str) or authority_id not in approved_authorities:
+                raise ValueError(f"Unknown recovery authority {authority_id!r}.")
+
+        terminal_authorities = dict(self._terminal_authority_snapshot)
+        recovery: dict[tuple[str, str], GovernanceAuthority] = {}
+        for cluster in clusters:
+            for invariant in cluster.invariants:
+                terminal = invariant.on_violation.name if invariant.on_violation else None
+                if terminal is not None:
+                    if terminal not in terminal_authorities:
+                        raise ValueError(f"Terminal state {terminal!r} needs a declared authority.")
+                    authority = terminal_authorities[terminal]
+                else:
+                    authority_id = recovery_authorities.get(cluster.name)
+                    if authority_id is None:
+                        raise ValueError(f"Cluster {cluster.name!r} needs an explicit recovery authority.")
+                    authority = approved_authorities[authority_id]
+                recovery[(cluster.name, invariant.name)] = authority
+
+        async def halt(cluster: Cluster, denial: ClusterInvariantViolation) -> None:
+            await store.halt(
+                cluster, self.identity_key, decision_id=decision_id, invariant_name=denial.invariant_name,
+                terminal_state_name=denial.terminal_state_name,
+                authority=recovery[(cluster.name, denial.invariant_name)], reason=denial.reason,
+            )
+
+        def escalation_authorities(cluster: Cluster, denial: ClusterGateDenied) -> list[GovernanceAuthority]:
+            authorities = [
+                authority for cluster_name, node_name, authority in self._cluster_node_authority_snapshot
+                if cluster_name == cluster.name
+                and (denial.state_unavailable or node_name in denial.failed_pre_nodes)
+            ]
+            if denial.detected_states or not authorities:
+                authorities.append(self.specification.approved_by)
+            return list(dict.fromkeys(authorities))
+
+        async def cluster_error(cluster: Cluster, error: Exception) -> None:
+            denial = ClusterGateDenied(
+                reason=f"Cluster {cluster.name!r} check or recording failed ({type(error).__name__}).",
+                identity_key=self.identity_key.value, instance_id=instance_id,
+                cluster_name=cluster.name, state_unavailable=True,
+            )
+            await store.escalate(cluster, self.identity_key, decision_id=decision_id,
+                                 authorities=escalation_authorities(cluster, denial), reason=denial.reason)
+
+        audit_gate_entries: dict[str, str] = {}
+
+        async def check(snapshots: Mapping[str, tuple[ClusterReservationItem, ...]],
+                        payloads: Mapping[str, Any]) -> None:
+            audit_gate_entries.clear()
+            states = {}
+            for cluster in clusters:
+                try:
+                    states[cluster.name] = await aggregate_state(
+                        cluster, candidate_input, snapshots[cluster.name], payloads[cluster.name]
+                    )
+                except Exception as error:
+                    denial = ClusterGateDenied(
+                        reason=f"Cluster {cluster.name!r} aggregate state provider failed ({type(error).__name__}).",
+                        identity_key=self.identity_key.value, instance_id=instance_id,
+                        cluster_name=cluster.name, state_unavailable=True,
+                    )
+                    await store.escalate(cluster, self.identity_key, decision_id=decision_id,
+                                         authorities=escalation_authorities(cluster, denial), reason=denial.reason)
+                    raise
+            records = await self.check_decision(
+                decision_point, candidate_input, ledger=ledger, decision_id=decision_id,
+                instance_id=instance_id, caused_by=caused_by, cluster_states=states,
+                _on_cluster_invariant=halt, _on_cluster_error=cluster_error,
+                _reservation_id=reservation_id,
+            )
+            audit_gate_entries.update(
+                (record.payload["cluster_name"], record.entry_id)
+                for record in records if "cluster_name" in record.payload
+            )
+
+        attempts: dict[tuple[str, str], int] = {}
+        while True:
+            try:
+                return await store.reserve(
+                    clusters, self.identity_key, reservation_id, cluster_payloads, check,
+                    decision_id=decision_id, _audit_gate_entries=audit_gate_entries,
+                    _audit_caused_by=caused_by,
+                )
+            except _ClusterDecisionDenied as denial:
+                cluster = next(cluster for cluster in clusters if cluster.name == denial.cluster_name)
+                authorities = escalation_authorities(cluster, denial)
+                nodes = [node for node in cluster.cluster_pre_nodes if node.name in denial.failed_pre_nodes]
+                retry = (enable_interventions and not denial.state_unavailable and not denial.detected_states
+                         and len(nodes) == len(denial.failed_pre_nodes) and bool(nodes)
+                         and len(set(denial.failed_pre_nodes)) == len(denial.failed_pre_nodes)
+                         and all(node.intervention is not None and node.fallback.on_failure == "INCREASE_DELTA"
+                                 and attempts.get((cluster.name, node.name), 0) < node.fallback.max_retries
+                                 for node in nodes))
+                if not retry:
+                    await store.escalate(cluster, self.identity_key, decision_id=decision_id,
+                                         authorities=authorities, reason=denial.reason)
+                    raise
+                for node in nodes:
+                    active_halt = await store.get_halt(cluster)
+                    if active_halt is not None:
+                        raise ClusterHalted(
+                            reason=f"Cluster {cluster.name!r} is halted pending human re-enablement",
+                            identity_key=self.identity_key.value, instance_id=instance_id,
+                            cluster_name=cluster.name, halt_id=active_halt.halt_id,
+                        )
+                    attempts[(cluster.name, node.name)] = attempts.get((cluster.name, node.name), 0) + 1
+                    intervention = node.intervention
+                    if intervention is None:
+                        raise RuntimeError(f"Cluster intervention {node.name!r} is unavailable.")
+                    try:
+                        result = await intervention(node.fallback.delta_factor)
+                        if not isinstance(result, bool):
+                            raise TypeError(f"Cluster intervention {node.name!r} must return a bool.")
+                    except Exception as error:
+                        await store.escalate(
+                            cluster, self.identity_key, decision_id=decision_id, authorities=authorities,
+                            reason=f"Cluster intervention {node.name!r} failed ({type(error).__name__}).",
+                        )
+                        raise
+                    if not result:
+                        await store.escalate(cluster, self.identity_key, decision_id=decision_id,
+                                             authorities=authorities, reason=denial.reason)
+                    try:
+                        ledger.write(
+                            LedgerEntryType.PRE_NODE, identity_key=self.identity_key.value,
+                            cluster_key=cluster.cluster_key.value, instance_id=instance_id, decision_id=decision_id,
+                            payload={"intervention": "cluster_retry", "primitive_name": node.name,
+                                     "succeeded": result, "attempt": attempts[(cluster.name, node.name)]},
+                        )
+                    except Exception as error:
+                        if result:
+                            await store.escalate(
+                                cluster, self.identity_key, decision_id=decision_id, authorities=authorities,
+                                reason=f"Cluster intervention {node.name!r} recording failed ({type(error).__name__}).",
+                            )
+                        raise
+                    if not result:
+                        raise
+
     def record_action(self, decision_point: str, *, ledger: VerbaLedger, decision_id: str,
-                      instance_id: str | None = None) -> LedgerEntry:
+                      instance_id: str | None = None, reservation_id: str | None = None,
+                      outcome: str | None = None, caused_by: str | None = None) -> LedgerEntry:
         """Record that the decision point's action ran (VerbaLedger.write_action),
         from the code path that ran it, so enforcement(decision_id) can show
         the gates held before it."""
         if decision_point not in self.decision_points:
             raise KeyError(f"No decision point {decision_point!r} in spec {self.specification.name!r}.")
+        if reservation_id is not None and (not isinstance(reservation_id, str) or not reservation_id.strip()):
+            raise ValueError("reservation_id must be a non-empty string.")
+        if outcome is not None and outcome not in ("succeeded", "failed", "unknown"):
+            raise ValueError("outcome must be succeeded, failed, or unknown.")
+        if caused_by is not None and (not isinstance(caused_by, str) or not caused_by.strip()):
+            raise ValueError("caused_by must be a non-empty ledger entry ID.")
+        details = {}
+        if reservation_id is not None:
+            details["reservation_id"] = reservation_id
+        if outcome is not None:
+            details["outcome"] = outcome
         return ledger.write_action(identity_key=self.identity_key.value, action_name=decision_point,
-                                   decision_id=decision_id, instance_id=instance_id)
+                                   decision_id=decision_id, instance_id=instance_id, caused_by=caused_by,
+                                   extra_payload=details)
 
 
 def build_spec(
@@ -1127,7 +1691,10 @@ def build_spec(
                 cluster_key=ClusterKey.from_constituents(members),
                 constituents=members,
                 cluster_inadmissible_states=tuple(
-                    ClusterInadmissibleState(s["name"], s["description"], s["signature"], s.get("note", ""))
+                    ClusterInadmissibleState(
+                        s["name"], s["description"], s["signature"], s.get("note", ""),
+                        detector=resolver(s["detector"]) if s.get("detector") else None,
+                    )
                     for s in c.get("cluster_inadmissible_states") or []
                 ),
                 cluster_pre_nodes=tuple(
@@ -1136,10 +1703,20 @@ def build_spec(
                         trigger_description=n["trigger_description"],
                         authority=authorities[n["authority"]].name,
                         intervention=resolver(n["intervention"]) if n.get("intervention") else None,
+                        fallback=Fallback(
+                            on_failure=(n.get("fallback") or {}).get("on_failure", "INCREASE_DELTA"),
+                            delta_factor=float((n.get("fallback") or {}).get("delta_factor", 1.5)),
+                            max_retries=(n.get("fallback") or {}).get("max_retries", 3),
+                            on_max_retries=(n.get("fallback") or {}).get("on_max_retries", "AUTOMATION_DENIED"),
+                        ),
+                        monitor=resolver(n["monitor"]) if n.get("monitor") else None,
+                        gamma_threshold=float(n.get("gamma_threshold", ROBUST_GAMMA_DEFAULT_THRESHOLD)),
                     )
                     for n in c.get("cluster_pre_nodes") or []
                 ),
                 invariants=tuple(invariants[n] for n in c.get("invariants") or []),
+                membership_revision=c.get("membership_revision", 1),
+                predecessor_cluster_key=c.get("predecessor_cluster_key"),
             )
         )
 
@@ -1171,6 +1748,17 @@ def build_spec(
         clusters=tuple(clusters),
         decision_points={dp["id"]: tuple(dp["gated_by"]) for dp in data["decision_points"]},
         terminal_for_gate=terminal_for_gate,
+        cluster_decision_points={dp["id"]: tuple(dp.get("cluster_gates") or ()) for dp in data["decision_points"]},
+        _authority_snapshot=tuple(authorities.items()),
+        _terminal_authority_snapshot=tuple(
+            (terminal["name"], authorities[terminal["authority"]])
+            for terminal in data.get("terminal_states") or []
+        ),
+        _cluster_node_authority_snapshot=tuple(
+            (cluster["name"], node["name"], authorities[node["authority"]])
+            for cluster in data.get("clusters") or []
+            for node in cluster.get("cluster_pre_nodes") or []
+        ),
     )
 
 

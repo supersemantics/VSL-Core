@@ -207,6 +207,27 @@ def schema() -> dict[str, Any]:
                             f"use a Gamma threshold of {ROBUST_GAMMA_HIGH_STAKES_THRESHOLD}.",
                         },
                         "gated_by": _list(gate_name, "The gates checked, in order, immediately before the action."),
+                        "cluster_gates": {
+                            **_list({"type": "string"}, "Named clusters whose aggregate rules must also pass."),
+                            "uniqueItems": True,
+                        },
+                        "cluster_examples": _list(
+                            {
+                                "type": "object",
+                                "required": ["given", "cluster_states", "expect"],
+                                "additionalProperties": False,
+                                "properties": {
+                                    "given": {"type": "object", "description": "The action candidate."},
+                                    "cluster_states": {
+                                        "type": "object", "additionalProperties": {"type": "object"},
+                                        "description": "Aggregate snapshots keyed by each bound cluster name.",
+                                    },
+                                    "expect": {"enum": ["allow", "deny"]},
+                                    "note": _text("Why the complete decision should allow or deny."),
+                                },
+                            },
+                            "Acceptance examples for the individual and cluster gates together.",
+                        ),
                         "records_action": {"type": "boolean", "default": True,
                                            "description": "Write an action record after the action runs "
                                            "(VerbaLedger.write_action), so enforcement() can show the gates "
@@ -390,7 +411,19 @@ def schema() -> dict[str, Any]:
                     "additionalProperties": False,
                     "properties": {
                         "name": _text("Name of the cluster."),
-                        "constituents": _list({"type": "string"}, "Identity keys of the agents governed together."),
+                        "constituents": {
+                            **_list({"type": "string", "pattern": r"\S"},
+                                    "Distinct, non-empty identity keys of the agents governed together."),
+                            "minItems": 2, "uniqueItems": True,
+                        },
+                        "membership_revision": {
+                            "type": "integer", "minimum": 1, "default": 1,
+                            "description": "Membership snapshot revision, incremented on each membership change.",
+                        },
+                        "predecessor_cluster_key": _text(
+                            "Previous membership key; required after revision 1. History is maintained by the caller.",
+                            pattern=r"\S",
+                        ),
                         "cluster_pre_nodes": _list(
                             {
                                 "type": "object",
@@ -401,6 +434,14 @@ def schema() -> dict[str, Any]:
                                     "trigger_description": _text("The aggregate signal that fires it."),
                                     "authority": _text("The id of the authority it escalates to."),
                                     "intervention": _callable("Optional intervention."),
+                                    "fallback": fallback,
+                                    "monitor": _callable("Optional async aggregate monitor returning a GammaEstimate."),
+                                    "gamma_threshold": {
+                                        "type": "number", "exclusiveMinimum": 1,
+                                        "default": ROBUST_GAMMA_DEFAULT_THRESHOLD,
+                                        "description": "Robust Gamma threshold for explicit cluster evaluation.",
+                                    },
+                                    "examples": examples,
                                 },
                             },
                             "Checks on the cluster as a whole.",
@@ -415,11 +456,16 @@ def schema() -> dict[str, Any]:
                                     "description": _text("What has gone wrong in aggregate."),
                                     "signature": _text("What you would observe."),
                                     "note": _text("Anything a reader must not miss."),
+                                    "detector": _callable(
+                                        "Optional async detector returning true when this state is present."
+                                    ),
+                                    "examples": examples,
                                 },
                             },
                             "States the cluster must not reach even when every agent passes its own gates.",
                         ),
                         "invariants": _list(gate_name, "Invariants (from this spec) that apply cluster-wide."),
+                        "examples": examples,
                     },
                 },
                 _c("cluster"),

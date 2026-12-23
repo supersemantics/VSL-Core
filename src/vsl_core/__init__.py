@@ -11,7 +11,23 @@ this vocabulary into a specific agent framework are separate packages
 contract those adapters must satisfy.
 """
 
-from .cluster import Cluster, ClusterInadmissibleState, ClusterPreNode
+from .cluster import (
+    Cluster,
+    ClusterEvaluation,
+    ClusterInadmissibleState,
+    ClusterInvariantResult,
+    ClusterPreNode,
+    ClusterPreNodeResult,
+    ClusterStateResult,
+)
+from .cluster_reservations import (
+    ClusterAuditEvent,
+    ClusterEscalation,
+    ClusterHalt,
+    ClusterReservation,
+    ClusterReservationItem,
+    SQLiteClusterReservationStore,
+)
 from .constructs import (
     AllowedState,
     DriftMonitor,
@@ -27,6 +43,9 @@ from .constructs import (
 from .exceptions import (
     AutomationDeniedException,
     CatalogValidationError,
+    ClusterGateDenied,
+    ClusterHalted,
+    ClusterInvariantViolation,
     ConformanceError,
     InvariantViolation,
     LedgerIntegrityError,
@@ -102,8 +121,18 @@ __all__ = [
     "registered_invariants",
     # cluster
     "Cluster",
+    "ClusterEvaluation",
     "ClusterInadmissibleState",
+    "ClusterInvariantResult",
     "ClusterPreNode",
+    "ClusterPreNodeResult",
+    "ClusterStateResult",
+    "ClusterReservation",
+    "ClusterReservationItem",
+    "ClusterAuditEvent",
+    "ClusterEscalation",
+    "ClusterHalt",
+    "SQLiteClusterReservationStore",
     # identity
     "IdentityKey",
     "ClusterKey",
@@ -163,6 +192,9 @@ __all__ = [
     # exceptions
     "VSLError",
     "AutomationDeniedException",
+    "ClusterGateDenied",
+    "ClusterHalted",
+    "ClusterInvariantViolation",
     "InvariantViolation",
     "LedgerIntegrityError",
     "CatalogValidationError",

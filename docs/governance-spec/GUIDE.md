@@ -254,6 +254,333 @@ cluster_inadmissible_states, cluster_pre_nodes, invariants)`. Use it when
 each agent passes its own gates but the group can still breach a limit: each
 refund is under the cap, the day's total is not.
 
+Membership requires at least two distinct, non-empty identity keys. The
+`ClusterKey` must be derived from exactly those members. `add_constituent()`
+and `remove_constituent()` return new snapshots, incrementing
+`membership_revision` and setting `predecessor_cluster_key`. A key describes
+the member set: removing a member can restore an earlier key, so retain the
+revision too. In a spec, the default is revision 1; for a later snapshot, set
+`membership_revision` and `predecessor_cluster_key` explicitly.
+
+Call `cluster.require_constituent(identity_key)` to reject a non-member.
+This only checks the supplied identity; the application must authenticate it,
+call the check before actions, and persist and validate history itself.
+Revisions are local snapshot metadata, not a globally unique version or a
+verified history. Declaring a cluster does not automatically run its rules.
+
+To make a cluster's checks executable, add optional `monitor` and `detector`
+references to the spec:
+
+```yaml
+cluster_pre_nodes:
+  - name: budget-headroom
+    trigger_description: Combined payout approaches the shared budget.
+    authority: finance-ops
+    monitor: refund_rules:budget_headroom
+    gamma_threshold: 1.2
+cluster_inadmissible_states:
+  - name: Budget Exceeded
+    description: Combined payouts exceed the budget.
+    signature: Total payouts are above the budget.
+    detector: refund_rules:budget_exceeded
+```
+
+Implement the referenced async functions: the monitor receives the aggregate
+state and returns a `GammaEstimate`; the detector receives the same state and
+returns a bool (`True` means the state is present). Cluster invariants are
+existing async boolean rules and receive that same input. Supply everything
+they require, including candidate action data where relevant:
+
+```python
+cluster = built_spec.clusters[0]
+report = await cluster.evaluate(aggregate_state)
+if not report.passes:
+    # The application decides how to block or escalate.
+    ...
+```
+
+The report contains every Pre-Node estimate and threshold, each invariant
+result, and each detected-state result. Gamma must be strictly above its
+threshold. Evaluation raises if there are no rules, any declared monitor or
+detector is missing, a result has the wrong type, or a callable fails.
+Existing description-only specs still build but cannot be evaluated until
+their callables are supplied. Evaluation alone does not authenticate, gather
+or reserve state, log, intervene, or gate an action.
+
+To require those checks before an action, add the cluster name to that
+decision point's `cluster_gates`, alongside its existing `gated_by` list:
+
+```yaml
+decision_points:
+  - id: issue_refund
+    description: Issue a refund.
+    kind: external_side_effect
+    gated_by: [refund-cap]
+    cluster_gates: [support-refunds-desk]
+```
+
+Declare the binding for every relevant action in each member's spec. The
+checker requires that the agent is a member and that every bound cluster has
+executable rules. Specs with no cluster bindings behave as before.
+
+For direct execution, supply the cluster's current aggregate state:
+
+```python
+await spec.check_decision(
+    "issue_refund", request, ledger=ledger, decision_id=decision_id,
+    cluster_states={"support-refunds-desk": snapshot},
+)
+# Only run the action after check_decision completes normally.
+```
+
+After a state-availability precheck, individual gates run first, followed by
+every bound cluster. A returned denial or missing state raises and is recorded.
+Rule errors propagate without a cluster-decision record: do not run the action
+after *any* exception. Cluster records carry the cluster key, membership
+revision and rule outcomes, not the aggregate state.
+
+For framework adapters, `compile_decision()` combines the entire decision
+into one callable accepted by a single-gate hook. Supply an async provider
+that returns the current aggregate state for `(cluster, candidate)`; return
+`None` if unavailable:
+
+```python
+async def cluster_state_provider(cluster, candidate):
+    return await budget_service.snapshot(cluster.cluster_key.value, candidate)
+
+gate = spec.compile_decision(
+    adapter, "issue_refund", cluster_state_provider=cluster_state_provider,
+)
+```
+
+Configure the framework hook's input extractor to match your rules. For
+example, Microsoft Agent Framework middleware defaults to the whole context;
+use its `tool_arguments` extractor for rules expecting an arguments dictionary.
+
+`compile()` instead returns ordered named gates; the integration must run
+**all** of them. For a bound decision, `gates_for()` and compiling one of its
+individual gates with `compile_gate()` raise rather than silently omit the
+cluster. This also applies when that individual gate is shared with an
+unbound decision. The application still authenticates the agent and supplies
+coherent, fresh state. A check alone does not reserve capacity.
+
+### Coordinating concurrent cluster actions
+
+`SQLiteClusterReservationStore` coordinates participating processes on one
+host through the same local SQLite database. `reserve_decision()` runs the
+individual and cluster gates against a consistent snapshot, then atomically
+reserves all clusters bound to that decision. If another reservation changes
+the snapshot first, the checks are repeated against the new snapshot.
+Projections, rules and monitors must be safe to repeat and have no side effects.
+Retries are bounded; repeated conflicts raise rather than permit an action.
+
+For example, assuming the cluster rules use `used`, `proposed` and `budget`:
+
+```python
+from vsl_core import SQLiteClusterReservationStore
+
+store = SQLiteClusterReservationStore("cluster-reservations.db")
+
+async def aggregate(cluster, request, existing, proposed):
+    return {
+        "used": sum(item.payload["amount"] for item in existing),
+        "proposed": proposed["amount"],
+        "budget": 100,
+    }
+
+reservation = await spec.reserve_decision(
+    "issue_refund", request, store=store, reservation_id=request["id"],
+    cluster_payloads={"support-refunds-desk": {"amount": request["amount"]}},
+    aggregate_state=aggregate, ledger=ledger, decision_id=request["id"],
+)
+# Only execute the action after reserve_decision returns successfully.
+# After confirmed success: await store.commit(reservation.reservation_id)
+# If the action is definitely not executed: await store.release(reservation.reservation_id)
+# For an unknown outcome, leave it reserved and reconcile it explicitly.
+```
+
+The payload for each bound cluster must be JSON data. The projection must
+include **both reserved and committed** items and the proposed action; it
+must use the same accounting rules across agents. A fixed initial balance can
+be included, but mutable capacity changes outside this store are not
+coordinated. All participating actions must use the same database and
+consistent cluster names, membership and policies. Existing checks using
+`check_decision()` or `compile_decision()` alone still do not reserve. The
+action must use the same candidate and payload that were checked.
+
+Framework hooks can call `reserve_decision()` as an async gate, but the
+application must finalize the reservation after the action. Reservation IDs
+must be unique and cannot be reused, even after release. After cancellation,
+process failure or an uncertain result, inspect `store.get(reservation_id)`
+and reconcile before attempting the action again. A reservation is never
+automatically expired. Only release it when the action is known not to have
+occurred; do not release it while an action can still execute. Committed
+items continue to count, and history is retained without automatic pruning.
+External side effects and SQLite are not one transaction, so this is not
+exactly-once execution.
+
+Membership changes require an explicit `await store.advance_membership(new_cluster)`
+to activate the next revision. Reconcile all outstanding reservations first;
+committed items remain in the snapshot and stale member revisions are
+rejected. The application must authenticate and
+authorize members, revision changes, finalization and reconciliation, and
+protect the database file. Payloads, authority contacts and approver records
+are stored in plaintext; include only what accounting needs. This local
+SQLite mechanism is not multi-host
+coordination and does not police actions that bypass it.
+
+Checks and ledger records can repeat under contention. Ledger `enforcement()`
+judges recorded gates; it does not prove every required gate ran or that a
+reservation was obtained.
+
+### Cluster audit and handovers
+
+Each successful reservation writes a `reserved` audit event for each cluster
+in the same SQLite transaction as the reservation. Commit and release write
+their events in the same transaction as the status change. Read them with
+`await store.audit_events(reservation_id)`; each event includes the acting
+identity, cluster key and membership revision, decision ID, and the ledger
+entry ID of the cluster gate that passed for the successful snapshot.
+Events are ordered by SQLite sequence. Retried checks can leave other gate
+records in the ledger; only the gate referenced by the `reserved` event
+belongs to the snapshot that was actually reserved.
+
+The application records an action's outcome explicitly:
+
+```python
+events = await store.audit_events(reservation.reservation_id)
+cluster_event = next(e for e in events if e.cluster_name == "support-refunds-desk")
+action = spec.record_action(
+    "issue_refund", ledger=ledger, decision_id=request["id"],
+    reservation_id=reservation.reservation_id, outcome="succeeded",
+    caused_by=cluster_event.gate_entry_id,
+)
+await store.record_action_outcome(
+    reservation.reservation_id, outcome="succeeded", ledger_entry_id=action.entry_id,
+)
+await store.commit(reservation.reservation_id)
+```
+
+Only record `succeeded` after success is known. A failed action can be
+recorded as `failed`; use `unknown` when its result is uncertain, and
+`not_performed` when it is known not to have run. Outcome records do not
+commit or release capacity: reconcile it separately. Do not call
+`record_action()` if the action did not run. An unknown outcome must remain
+reserved until reconciled.
+
+To link a handover, write it with `ledger.write_handover()`, then pass its
+entry ID as `caused_by` to the receiving agent's `reserve_decision()`.
+Its gate record points to that entry, and the SQLite reservation event
+stores both IDs. Use the same ledger, or retain access to both ledgers if
+agents use separate stores. The links are caller-supplied references; they
+do not authenticate agents or automatically validate that an entry is the
+intended handover. For multi-cluster reservations, inspect each cluster's
+event; an action entry has only one `caused_by` link.
+
+Audit events omit reservation payloads and aggregate state. The separate
+reservation tables still retain the payload needed for accounting, and
+ledger gate records retain rule names and measurements. SQLite audit rows
+are not tamper-evident; restrict access and protect and back up the database.
+Direct `store.reserve()` calls without `reserve_decision()` have no ledger
+gate link unless the application records and correlates one separately.
+Older clients and direct database writes can change reservations without
+writing these audit events; all participating writers must use this version.
+Use a persistent ledger store where durable ledger records are required.
+`VerbaLedger()` without a store is in-memory. SQLite, the ledger and the
+external action do **not** share a transaction: a crash can leave gate
+records without a reservation, or a reservation/outcome without a matching
+ledger record. Investigate such gaps before taking or repeating an action.
+Provider errors, halted attempts, and recording failures need not produce
+a gate record. Existing reservations created before audit was enabled do
+not acquire fabricated creation history.
+
+### Cluster intervention and escalation
+
+The SQLite `reserve_decision()` path halts a cluster durably when a cluster
+invariant returns false. A halt blocks new reservations through that database,
+including checks begun earlier that have not yet committed a reservation.
+Already-reserved actions are not stopped or cancelled: reconcile them before
+re-enabling. An intervention checks for a halt before starting, but can
+still run if a halt occurs concurrently after that check.
+Calls that bypass the store, including `check_decision()` and
+`compile_decision()` alone, do not enforce this halt. Framework integrations
+must call `reserve_decision()` as their gate and finalize the reservation
+after the action. Every participating process must use a version that
+enforces halts; older clients can bypass them.
+
+A halt queues an escalation for the invariant's declared Terminal State
+authority. If the invariant has no Terminal State, supply an explicit
+`recovery_authorities={cluster_name: authority_id}` to `reserve_decision()`;
+otherwise it refuses to start. For a failed cluster Pre-Node, the queue
+names that Pre-Node's declared authority. Detected inadmissible states go
+to the specification's approving authority; unavailable state or rule
+errors go to the cluster Pre-Nodes' authorities, or the approving authority
+if there are none. Authority routes are captured when the spec is built;
+rebuild it to change them. Provider and rule exceptions still propagate and must
+block the action.
+
+Pre-Node intervention is **opt-in**. Configure its existing async
+`intervention` and an optional `fallback` in the cluster spec:
+
+```yaml
+cluster_pre_nodes:
+  - name: budget-headroom
+    trigger_description: Combined payout approaches the shared budget.
+    authority: finance-ops
+    monitor: refund_rules:budget_headroom
+    intervention: refund_rules:increase_budget_headroom
+    fallback:
+      on_failure: INCREASE_DELTA
+      delta_factor: 1.5
+      max_retries: 2
+```
+
+Pass `enable_interventions=True` to `reserve_decision()`. After a failed
+Pre-Node, its intervention receives `delta_factor` and must return a bool.
+Only a `True` result triggers a fresh snapshot and recheck. Retries are
+bounded by each Pre-Node's `max_retries` per call; callers need separate
+rate limits if they need a bound across calls or processes. Missing state,
+detected inadmissible states and invariant failures are not retried.
+An intervention that returns false, raises, or returns a non-bool blocks the
+action and queues an escalation. Never release an uncertain reservation as
+an intervention.
+
+Escalations are durable **pending delivery**, not automatically sent:
+
+```python
+for event in await store.pending_escalations():
+    for index, authority in enumerate(event.authorities):
+        await deliver(authority, event, delivery_id=f"{event.escalation_id}:{index}")
+    await store.mark_escalation_delivered(event.escalation_id)
+```
+
+The application implements `deliver`, retries delivery and authenticates
+access. Delivery can repeat after a crash or with multiple workers; make it
+idempotent. A database failure can prevent a halt or escalation from being
+persisted: propagate the error, keep actions blocked, and alert independently.
+
+After investigation, an authenticated human acting for the halt's recorded
+authority can re-enable the cluster:
+
+```python
+from vsl_core import Evidence
+
+halt = await store.get_halt(cluster)
+transition = await store.reenable(
+    cluster, halt_id=halt.halt_id, authority=halt.authority,
+    authorised_by=reviewer_name,
+    evidence=Evidence(root_cause_analysis="...", specification_update_proposal="..."),
+)
+```
+
+The active halt ID and exact authority must match, and all outstanding
+reservations must be reconciled first. The reviewer must also confirm any
+in-flight intervention has finished; the store does not track interventions.
+The store records the approver and evidence hash; it does not authenticate
+the human, verify the evidence, or write the transition to the separate
+VerbaLedger. Membership cannot advance while halted. Re-enablement does not
+approve an action: the next action must pass all checks and reserve again.
+
 ### Ledger plan
 
 vsl-core does not write the ledger for you. **In vsl_core:**
@@ -300,6 +627,62 @@ States and thresholds) records where each item comes from: requirement ids,
 Jira or Azure DevOps keys, policy sections. They are carried into the
 generated rule stubs.
 
+### Cluster acceptance examples
+
+For Python generation, cluster Pre-Nodes and inadmissible states can have
+`examples` with aggregate inputs. `allow` means the monitor's robust Gamma
+passes its threshold, or the detector returns `False`; `deny` means the
+opposite. A cluster can also have `examples` evaluated against **all** its
+rules together:
+
+```yaml
+clusters:
+  - name: support-refunds-desk
+    constituents: [refund-agent, goodwill-credit-agent]
+    cluster_pre_nodes:
+      - name: budget-headroom
+        trigger_description: Combined payout approaches the shared budget.
+        authority: finance-ops
+        monitor: refund_rules:budget_headroom
+        examples:
+          - {given: {headroom: 2}, expect: allow}
+          - {given: {headroom: 1}, expect: deny}
+    cluster_inadmissible_states:
+      - name: Budget Exceeded
+        description: Combined payouts exceed the budget.
+        signature: Total payouts are above the budget.
+        detector: refund_rules:budget_exceeded
+        examples:
+          - {given: {exceeded: false}, expect: allow}
+          - {given: {exceeded: true}, expect: deny}
+    examples:
+      - {given: {headroom: 2, exceeded: false}, expect: allow}
+      - {given: {headroom: 2, exceeded: true}, expect: deny}
+```
+
+Include fields needed by every cluster rule, including any referenced
+invariants. To test the binding itself, add `cluster_examples` to the
+decision point:
+
+```yaml
+cluster_gates: [support-refunds-desk]
+cluster_examples:
+  - given: {amount: 20, customer_history: [100]}
+    cluster_states: {support-refunds-desk: {headroom: 2, exceeded: false}}
+    expect: allow
+  - given: {amount: 20, customer_history: [100]}
+    cluster_states: {support-refunds-desk: {headroom: 2, exceeded: true}}
+    expect: deny
+```
+
+Each `cluster_states` mapping must contain exactly the bound clusters. For a
+`deny` decision example, the individual gates must pass and a cluster gate
+must deny; an individual denial does not prove the cluster binding works.
+Generated Python tests require at least one decision example for each bound
+decision; include both allow and deny cases to pin the behavior. Cluster
+examples pass their mappings directly to rules; the individual-gate
+`candidate_from_example` hook does not transform cluster or decision inputs.
+
 ## Generated code
 
 ```
@@ -320,6 +703,15 @@ content, so comments and formatting do not change it. TypeScript uses
 `@supersemantics/vsl-core` (0.3 or later); `deno` imports it as
 `npm:@supersemantics/vsl-core` for Supabase Edge Functions and other Deno
 backends.
+
+Python generation supports cluster rules and bindings, including monitor,
+detector and intervention stubs. `load()` builds the cluster bindings using
+`build_spec()`. TypeScript and Deno generation explicitly reject cluster
+bindings and executable cluster rules or examples; non-cluster generation is
+unchanged. Generated cluster tests exercise `check_decision()` with supplied
+snapshots; they do not test reservations, concurrency, halt or recovery. In
+production, use `reserve_decision()` with the shared store for coordinated
+actions, as described above.
 
 **Where the rule module goes.** A dotted module name in the spec
 (`my_agent.rules:within_cap`) is an import path, so its stub is written at

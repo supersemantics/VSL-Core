@@ -47,7 +47,12 @@ def _generate(args) -> int:
     out = Path(args.out)
     problems = 0
     import_ext = None if args.import_ext == "none" else args.import_ext
-    for f in generate(data, args.target, import_ext=import_ext, test_runner=args.test_runner):
+    try:
+        files = generate(data, args.target, import_ext=import_ext, test_runner=args.test_runner)
+    except ValueError as exc:
+        print(f"Cannot generate: {exc}", file=sys.stderr)
+        return 1
+    for f in files:
         path = Path(f.path[len("@root/"):]) if f.path.startswith("@root/") else out / f.path
         if f.owned_by_generator:
             current = path.read_text(encoding="utf-8") if path.exists() else None
