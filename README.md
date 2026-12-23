@@ -8,7 +8,7 @@ description: Framework-agnostic VSL governance primitives and hash-chained audit
 The framework-agnostic and model-agnostic foundation of **VSL** (VERBA Specification Language) — a governance vocabulary for deciding whether an automated system's next action is allowed to happen, and proving that decision was made.
 
 Zero required third-party runtime dependencies. Optional immudb storage uses
-the official Python SDK. MIT licensed.
+the official Python SDK. Apache 2.0 licensed.
 
 ## What this is — and isn't
 
@@ -402,4 +402,4 @@ should return nothing. A fresh virtual environment containing only `vsl-core` an
 
 ## License
 
-MIT — see [LICENSE](https://github.com/supersemantics/VSL-Core/blob/HEAD/LICENSE). Copyright Super Semantics.
+Apache License 2.0 — see [LICENSE](https://github.com/supersemantics/VSL-Core/blob/HEAD/LICENSE) and [NOTICE](https://github.com/supersemantics/VSL-Core/blob/HEAD/NOTICE). Copyright Super Semantics.

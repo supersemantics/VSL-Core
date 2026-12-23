@@ -2,6 +2,14 @@
 
 What changed in each release, and why. Newest first.
 
+## 0.5.1 (2026-12-23, tag `v0.5.1`): Apache License 2.0
+
+**Before:** the MIT License.
+
+**After:** the Apache License 2.0, which also gives users a licence to any patents contributors hold on their work. Nothing else changes: the code behaves as in 0.5.0. `NOTICE` keeps the MIT notice for earlier contributions.
+
+Versions up to 0.5.0 stay under the MIT License.
+
 ## 0.5.0 (2026-12-13, tag `v0.5.0`): governance specs
 
 ### Added: a template for the people who own the rules
