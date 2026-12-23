@@ -113,17 +113,22 @@
       "name": "Cluster",
       "module": "vsl_core.cluster",
       "kind": "dataclass (frozen)",
-      "purpose": "Aggregates constituent systems by IdentityKey (not by Instance) for multi-agent risk. Raises ValueError at construction if a declared constituent isn't covered by its own cluster_key.",
+      "purpose": "Aggregates constituent systems by IdentityKey (not by Instance) for multi-agent risk. Requires at least two unique constituents and a key derived from exactly those members. Authentication, history storage, and enforcement are the caller's responsibility.",
       "fields": [
         {"name": "name", "type": "str", "required": true},
         {"name": "cluster_key", "type": "ClusterKey", "required": true},
         {"name": "constituents", "type": "tuple[IdentityKey, ...]", "required": true},
         {"name": "cluster_inadmissible_states", "type": "tuple[ClusterInadmissibleState, ...]", "default": "()"},
         {"name": "cluster_pre_nodes", "type": "tuple[ClusterPreNode, ...]", "default": "()"},
-        {"name": "invariants", "type": "tuple[Invariant, ...]", "default": "()"}
+        {"name": "invariants", "type": "tuple[Invariant, ...]", "default": "()"},
+        {"name": "membership_revision", "type": "int", "default": 1},
+        {"name": "predecessor_cluster_key", "type": "str | None", "default": null}
       ],
       "methods": [
-        {"name": "add_constituent(identity_key)", "returns": "Cluster", "note": "returns a new Cluster with the constituent added and cluster_key recomputed"}
+        {"name": "add_constituent(identity_key)", "returns": "Cluster", "note": "returns a new membership revision with the constituent added"},
+        {"name": "remove_constituent(identity_key)", "returns": "Cluster", "note": "returns a new membership revision with the constituent removed"},
+        {"name": "require_constituent(identity_key)", "returns": "None", "note": "raises for a non-member; the caller must authenticate the identity"},
+        {"name": "evaluate(aggregate_state)", "returns": "ClusterEvaluation", "note": "async explicit report over cluster monitors, invariants, and detectors; does not gate actions or obtain shared state"}
       ]
     },
     {
@@ -283,7 +288,7 @@
       "name": "GammaEstimate",
       "module": "vsl_core.metrics",
       "kind": "dataclass (frozen)",
-      "purpose": "What a PreNode's monitor callable returns.",
+      "purpose": "What a PreNode's monitor callable returns. Positive-infinite gamma_hat represents genuinely unbounded headroom; NaN and negative infinity are invalid. Estimation error must be finite and nonnegative. Gate-decision ledger schema 1.1 encodes unbounded gamma_hat and robust_gamma as the string \"Infinity\"; finite scores remain numbers. Historical records load unchanged.",
       "fields": [
         {"name": "gamma_hat", "type": "float", "required": true},
         {"name": "delta_estimation_error", "type": "float", "default": 0.0},

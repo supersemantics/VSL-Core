@@ -224,6 +224,50 @@
               "description": "The name of an Invariant or a Pre-Node in this spec."
             }
           },
+          "cluster_gates": {
+            "type": "array",
+            "description": "Named clusters whose aggregate rules must also pass.",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "cluster_examples": {
+            "type": "array",
+            "description": "Acceptance examples for the individual and cluster gates together.",
+            "items": {
+              "type": "object",
+              "required": [
+                "given",
+                "cluster_states",
+                "expect"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "given": {
+                  "type": "object",
+                  "description": "The action candidate."
+                },
+                "cluster_states": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "object"
+                  },
+                  "description": "Aggregate snapshots keyed by each bound cluster name."
+                },
+                "expect": {
+                  "enum": [
+                    "allow",
+                    "deny"
+                  ]
+                },
+                "note": {
+                  "type": "string",
+                  "description": "Why the complete decision should allow or deny."
+                }
+              }
+            }
+          },
           "records_action": {
             "type": "boolean",
             "default": true,
@@ -1230,7 +1274,7 @@
     },
     "clusters": {
       "type": "array",
-      "description": "Several agents governed together, because together they can do what none can alone. A cluster has its own Pre-Nodes and Inadmissible States that watch the aggregate.\n\nWhen: Every agent passes its own gates but the group can still breach a limit.\n\nIn vsl_core: vsl_core.cluster.Cluster(name, cluster_key=ClusterKey.from_constituents(...), constituents, cluster_inadmissible_states, cluster_pre_nodes, invariants).",
+      "description": "Several agents governed together, because together they can do what none can alone. A cluster can explicitly evaluate aggregate Pre-Nodes, Invariants and Inadmissible States.\n\nWhen: Every agent passes its own gates but the group can still breach a limit.\n\nIn vsl_core: vsl_core.cluster.Cluster(name, cluster_key=ClusterKey.from_constituents(...), constituents, cluster_inadmissible_states, cluster_pre_nodes, invariants).",
       "items": {
         "type": "object",
         "required": [
@@ -1245,10 +1289,24 @@
           },
           "constituents": {
             "type": "array",
-            "description": "Identity keys of the agents governed together.",
+            "description": "Distinct, non-empty identity keys of the agents governed together.",
             "items": {
-              "type": "string"
-            }
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "minItems": 2,
+            "uniqueItems": true
+          },
+          "membership_revision": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1,
+            "description": "Membership snapshot revision, incremented on each membership change."
+          },
+          "predecessor_cluster_key": {
+            "type": "string",
+            "description": "Previous membership key; required after revision 1. History is maintained by the caller.",
+            "pattern": "\\S"
           },
           "cluster_pre_nodes": {
             "type": "array",
@@ -1278,6 +1336,80 @@
                   "type": "string",
                   "description": "Optional intervention. Written as package.module:function by a developer; leave 'TODO: ...' until the function exists.",
                   "pattern": "^(TODO.*|[A-Za-z_][\\w.]*:[A-Za-z_]\\w*)$"
+                },
+                "fallback": {
+                  "type": "object",
+                  "description": "What a Pre-Node does when its check fails: on_failure (INCREASE_DELTA widens the safety margin by delta_factor and tries again), up to max_retries, then on_max_retries (AUTOMATION_DENIED: the action does not happen).\n\nWhen: Every Pre-Node has one; the defaults are INCREASE_DELTA, 1.5, 3, AUTOMATION_DENIED.\n\nIn vsl_core: vsl_core.constructs.Fallback(on_failure, delta_factor, max_retries, on_max_retries). Declared on the Pre-Node; the adapter that compiles the gate runs the retries.",
+                  "additionalProperties": false,
+                  "properties": {
+                    "on_failure": {
+                      "enum": [
+                        "INCREASE_DELTA",
+                        "AUTOMATION_DENIED"
+                      ],
+                      "default": "INCREASE_DELTA",
+                      "description": "INCREASE_DELTA: widen the safety margin by delta_factor and check again. AUTOMATION_DENIED: deny at the first failure."
+                    },
+                    "delta_factor": {
+                      "type": "number",
+                      "exclusiveMinimum": 0,
+                      "default": 1.5,
+                      "description": "How much each retry widens the margin."
+                    },
+                    "max_retries": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "default": 3,
+                      "description": "Retries before the action is denied."
+                    },
+                    "on_max_retries": {
+                      "enum": [
+                        "AUTOMATION_DENIED"
+                      ],
+                      "default": "AUTOMATION_DENIED",
+                      "description": "After the last retry the action does not happen."
+                    }
+                  }
+                },
+                "monitor": {
+                  "type": "string",
+                  "description": "Optional async aggregate monitor returning a GammaEstimate. Written as package.module:function by a developer; leave 'TODO: ...' until the function exists.",
+                  "pattern": "^(TODO.*|[A-Za-z_][\\w.]*:[A-Za-z_]\\w*)$"
+                },
+                "gamma_threshold": {
+                  "type": "number",
+                  "exclusiveMinimum": 1,
+                  "default": 1.1,
+                  "description": "Robust Gamma threshold for explicit cluster evaluation."
+                },
+                "examples": {
+                  "type": "array",
+                  "description": "Acceptance examples, written by the business: inputs this gate must allow and must deny. They become generated tests, so whoever implements the rule (a developer or an AI builder) must make them pass. Give at least one allow and one deny, ideally on both sides of every limit.",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "given",
+                      "expect"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "given": {
+                        "type": "object",
+                        "description": "The input the gate receives, as the agent's code will pass it (e.g. {amount: 2001, policy_active: true})."
+                      },
+                      "expect": {
+                        "enum": [
+                          "allow",
+                          "deny"
+                        ],
+                        "description": "What the gate must decide for this input."
+                      },
+                      "note": {
+                        "type": "string",
+                        "description": "Why, in business terms (e.g. 'one dollar over the cap')."
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -1309,6 +1441,40 @@
                 "note": {
                   "type": "string",
                   "description": "Anything a reader must not miss."
+                },
+                "detector": {
+                  "type": "string",
+                  "description": "Optional async detector returning true when this state is present. Written as package.module:function by a developer; leave 'TODO: ...' until the function exists.",
+                  "pattern": "^(TODO.*|[A-Za-z_][\\w.]*:[A-Za-z_]\\w*)$"
+                },
+                "examples": {
+                  "type": "array",
+                  "description": "Acceptance examples, written by the business: inputs this gate must allow and must deny. They become generated tests, so whoever implements the rule (a developer or an AI builder) must make them pass. Give at least one allow and one deny, ideally on both sides of every limit.",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "given",
+                      "expect"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "given": {
+                        "type": "object",
+                        "description": "The input the gate receives, as the agent's code will pass it (e.g. {amount: 2001, policy_active: true})."
+                      },
+                      "expect": {
+                        "enum": [
+                          "allow",
+                          "deny"
+                        ],
+                        "description": "What the gate must decide for this input."
+                      },
+                      "note": {
+                        "type": "string",
+                        "description": "Why, in business terms (e.g. 'one dollar over the cap')."
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -1319,6 +1485,35 @@
             "items": {
               "type": "string",
               "description": "The name of an Invariant or a Pre-Node in this spec."
+            }
+          },
+          "examples": {
+            "type": "array",
+            "description": "Acceptance examples, written by the business: inputs this gate must allow and must deny. They become generated tests, so whoever implements the rule (a developer or an AI builder) must make them pass. Give at least one allow and one deny, ideally on both sides of every limit.",
+            "items": {
+              "type": "object",
+              "required": [
+                "given",
+                "expect"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "given": {
+                  "type": "object",
+                  "description": "The input the gate receives, as the agent's code will pass it (e.g. {amount: 2001, policy_active: true})."
+                },
+                "expect": {
+                  "enum": [
+                    "allow",
+                    "deny"
+                  ],
+                  "description": "What the gate must decide for this input."
+                },
+                "note": {
+                  "type": "string",
+                  "description": "Why, in business terms (e.g. 'one dollar over the cap')."
+                }
+              }
             }
           }
         }

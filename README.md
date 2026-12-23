@@ -141,9 +141,25 @@ agents use the same gate name and decision ID.
 
 Invariant rules must return actual booleans: a string such as `"false"`, an integer,
 or `None` raises `TypeError` in spec execution and the reference adapter.
-Gamma scores and estimation-error bounds must be finite numbers, error bounds
-must be nonnegative, and Gamma thresholds must be finite and greater than 1.
+Gamma scores must be finite numbers or positive infinity for genuinely unbounded
+headroom. NaN and negative infinity are invalid. Estimation-error bounds must be
+finite and nonnegative, and Gamma thresholds must be finite and greater than 1.
 Invalid values raise `ValueError` rather than producing a misleading approval.
+
+For example, a speed monitor can return
+`GammaEstimate(gamma_hat=float("inf") if speed == 0 else limit / abs(speed))`
+after validating that the input speed and limit are meaningful. This preserves
+zero-speed compatibility without substituting an arbitrary large score. It only
+passes this gate: other gates still run and can deny the action.
+
+New gate-decision records (ledger schema `1.1`) encode unbounded `gamma_hat`
+and `robust_gamma` as the JSON string `"Infinity"`, in memory and on disk.
+Finite scores remain JSON numbers. Readers of these two fields must accept
+the marker; `float(value)` restores it to positive infinity in Python.
+Historical payloads, including older Python JSON records containing an unquoted
+`Infinity`, load unchanged so their existing hashes remain verifiable.
+Do not rewrite historical entries. This encoding applies to these gate fields,
+not arbitrary user-supplied payload values.
 
 vsl-core does not calculate F2. F2 can't be declared: it has to be measured from how the model behaves at the guarded call. That measurement is part of Super Semantics' paid offering.
 

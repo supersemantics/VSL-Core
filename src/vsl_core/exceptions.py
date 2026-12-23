@@ -67,6 +67,31 @@ class InvariantViolation(AutomationDeniedException):
     terminal_state_name: str | None = None
 
 
+@dataclass
+class ClusterGateDenied(AutomationDeniedException):
+    """A cluster check denied an action without violating an invariant."""
+
+    cluster_name: str = ""
+    failed_pre_nodes: tuple[str, ...] = ()
+    detected_states: tuple[str, ...] = ()
+    state_unavailable: bool = False
+
+
+@dataclass
+class ClusterInvariantViolation(InvariantViolation):
+    """An invariant violation attributed to a particular cluster."""
+
+    cluster_name: str = ""
+
+
+@dataclass
+class ClusterHalted(AutomationDeniedException):
+    """A durable cluster halt prevented a new reservation."""
+
+    cluster_name: str = ""
+    halt_id: str = ""
+
+
 class LedgerIntegrityError(VSLError):
     """Raised by VerbaLedger.write() when an operation assumes an intact
     chain that the ledger can already tell is broken (e.g. appending to a

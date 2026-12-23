@@ -131,6 +131,12 @@ class GammaEstimate:
     encoding, not a measurement. For a rule that must never be broken, use
     an Invariant rather than a large threshold. Record each decision with
     VerbaLedger.write_gate_decision() if Gamma is to be tracked over time.
+
+    Positive infinity represents genuinely unbounded headroom (for example,
+    a speed-limit ratio when the requested speed is zero). It is not a
+    missing-data default and does not bypass other gates. NaN and negative
+    infinity are invalid; estimation error must remain finite and nonnegative.
+    Gate-decision ledger records encode positive infinity as "Infinity".
     """
 
     gamma_hat: float
@@ -141,7 +147,12 @@ class GammaEstimate:
     def __post_init__(self) -> None:
         for name in ("gamma_hat", "delta_estimation_error"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{name} must be a number.")
+            if name == "gamma_hat":
+                if math.isnan(value) or value == -math.inf:
+                    raise ValueError("gamma_hat must be finite or positive infinity.")
+            elif not math.isfinite(value):
                 raise ValueError(f"{name} must be a finite number.")
         if self.delta_estimation_error < 0:
             raise ValueError("delta_estimation_error must be nonnegative.")

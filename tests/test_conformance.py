@@ -45,6 +45,31 @@ def test_reference_adapter_pre_node_blocks_before_side_effect_mechanically():
     assert counter[0] == 0
 
 
+def test_unbounded_speed_headroom_does_not_bypass_another_gate():
+    async def monitor(speed):
+        return GammaEstimate(gamma_hat=float("inf") if speed == 0 else 1.0 / abs(speed))
+
+    async def permission(_):
+        return False
+
+    adapter = PlainPythonReferenceAdapter()
+    speed_gate = adapter.compile_pre_node(PreNode(name="speed", description="d", monitor=monitor))
+    permission_gate = adapter.compile_invariant(Invariant(name="permission", description="d", rule=permission))
+    actions = []
+
+    async def run():
+        await speed_gate(0.0)
+        with pytest.raises(AutomationDeniedException):
+            await speed_gate(2.0)
+        await speed_gate(0.0)
+        await permission_gate(0.0)
+        actions.append("ran")
+
+    with pytest.raises(InvariantViolation):
+        asyncio.run(run())
+    assert actions == []
+
+
 def test_reference_adapter_invariant_violation_is_specific_type():
     async def failing_rule(_candidate_input):
         return False

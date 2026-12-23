@@ -2,6 +2,89 @@
 
 What changed in each release, and why. Newest first.
 
+## Unreleased
+
+### Fixed: unbounded Gamma compatibility
+
+Restore positive-infinite `GammaEstimate.gamma_hat` for genuinely unbounded
+headroom, including ROS2 zero-speed monitors. NaN, negative infinity, and
+non-finite or negative estimation-error bounds remain invalid; thresholds
+remain finite and greater than 1. No other gate is bypassed.
+
+New gate-decision payloads encode positive-infinite `gamma_hat` and
+`robust_gamma` as the JSON string `"Infinity"` under ledger schema `1.1`.
+Finite values remain numbers. Historical entries retain their original
+schema, payload and hashes; no ledger migration or rewriting is performed.
+Consumers of the two score fields must recognize the string marker.
+Package versions, dependency ranges and the finite-score Gamma rule are unchanged.
+
+### Added: Python cluster specification generation
+
+Python generation now includes cluster bindings, executable rule stubs and
+acceptance tests for cluster monitors, inadmissible states, complete cluster
+evaluations and bound decisions. Generated decision examples exercise
+individual and cluster gates together. TypeScript and Deno still reject
+cluster generation until their runtime supports it.
+
+### Added: cluster reservation audit and traceability
+
+SQLite reservation creation and finalization now write transactional audit
+events linked to the successful cluster gate and optional handover in
+VerbaLedger. Applications can record action outcomes and inspect a
+reservation's event history without copying its payload into the audit
+events. Ledger, SQLite and external actions remain separate transactions;
+callers must reconcile gaps and authenticate the linked identities.
+
+### Added: cluster intervention and escalation
+
+Cluster-bound reservations durably halt on cluster invariant violations and
+queue escalations to the responsible authority. Re-enablement requires the
+recorded authority, a named human, evidence, and reconciliation of outstanding
+reservations. Optional, bounded Pre-Node intervention retries recheck fresh
+state. Escalations are queued for application delivery; authentication and
+external side-effect control remain application responsibilities. Standalone
+checks do not enforce the shared halt.
+
+### Added: durable cluster reservations
+
+`SQLiteClusterReservationStore` coordinates participating processes on one
+host. `reserve_decision()` checks a decision and atomically reserves all its
+bound clusters against concurrent changes. Reservations persist through
+uncertain outcomes until explicitly committed or released; membership
+revisions must be advanced explicitly after outstanding reservations are
+reconciled. The application supplies correct
+aggregate projections, authenticates callers, and reconciles external
+actions. Snapshot checks alone still do not reserve capacity.
+
+### Added: cluster-bound decisions
+
+Decision points can name `cluster_gates`. `check_decision()` requires a state
+snapshot per bound cluster and denies missing state or failed checks.
+`compile()` appends cluster gates and requires an async state provider;
+`compile_decision()` combines all the gates into a single framework hook.
+These checks do not authenticate the agent or reserve shared resources, and
+code generation for cluster-bound decisions is supported for Python only.
+
+### Added: explicit cluster rule evaluation
+
+Cluster Pre-Nodes can now carry an async Gamma monitor and threshold, and
+cluster inadmissible states can carry an async boolean detector. An explicit
+`Cluster.evaluate(aggregate_state)` returns a report for all monitors,
+invariants and detectors. Description-only declarations remain valid but
+cannot be evaluated without their callables. Evaluation does not obtain
+shared state or block actions. Specs can name these callables, but generation
+for specs using them is supported for Python only.
+
+### Changed: cluster membership snapshots
+
+Clusters now require at least two unique, non-empty member identities and a
+valid key derived from exactly those members. Existing clusters whose keys
+include extra members, or whose keys were constructed with an arbitrary value,
+must be corrected. Adding or removing a member returns an immutable snapshot
+with a new membership revision and predecessor key. `require_constituent()`
+checks a supplied identity but does not authenticate it or run automatically;
+the application must enforce the check and maintain revision history.
+
 ## 0.5.1 (2026-12-23, tag `v0.5.1`): Apache License 2.0
 
 **Before:** the MIT License.

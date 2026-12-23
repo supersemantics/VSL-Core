@@ -103,6 +103,9 @@ authorities:
 # DECISION POINTS: the actions that need a gate                       (PM/BA)
 # Not a class: this is where the developer calls the compiled gates, right
 # before the action, and records them in the ledger under one decision_id.
+# For a shared limit, add cluster_gates: [cluster-name] to every relevant
+# member action. Add cluster_examples with given, cluster_states and expect
+# to test both individual and cluster gates. The application supplies state.
 #
 # kind:
 #   external_side_effect  changes another system (payment, email, DB write)
@@ -291,16 +294,28 @@ handovers: []
 clusters: []
 #  - name: refunds-desk
 #    constituents: [refund-agent, goodwill-agent]
+#    membership_revision: 1  # increment when membership changes
+#    # predecessor_cluster_key: cluster-v2-...  # required after revision 1
 #    cluster_pre_nodes:
 #      - name: daily-refund-total
 #        trigger_description: "all refunds today exceed the daily budget"
 #        authority: governance-owner
+#        monitor: refund_rules:budget_headroom  # optional async GammaEstimate monitor
+#        gamma_threshold: 1.2
+#        examples:
+#          - {given: {headroom: 2}, expect: allow}
+#          - {given: {headroom: 1}, expect: deny}
 #    cluster_inadmissible_states:
 #      - name: Daily Budget Exceeded
 #        description: "the desk refunded more than the budget in one day"
 #        signature: "sum of refund actions since midnight > daily budget"
 #        note: "Each agent within its own cap is not enough."
+#        detector: refund_rules:budget_exceeded  # optional async bool; true means detected
+#        examples:
+#          - {given: {exceeded: false}, expect: allow}
+#          - {given: {exceeded: true}, expect: deny}
 #    invariants: [example-invariant]
+#    # Cluster-wide examples use the full aggregate state expected by every rule.
 
 # ----------------------------------------------------------------------------
 # LEDGER: what is recorded, and where                                  (DEV)
