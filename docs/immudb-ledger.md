@@ -82,7 +82,7 @@ closes an injected client.
 ## Persistence and recovery
 
 Each append first seals and saves the entry locally, flushing and syncing
-the file to disk by default. It then synchronizes local entries using
+the file to disk by default. It then replicates entries using
 immudb `verifiedGet` and `verifiedSet`. Remote keys have the form
 `<namespace>/entries/<20-digit-sequence>` and contain the complete JSON
 entry, including its original ID, timestamp, sequence, and hashes.
@@ -108,7 +108,10 @@ except ImmuDBSyncError as error:
 After restoring connectivity, reopen the store over the same file and call
 `sync()`. It returns the number of missing entries written. Repeated syncs
 skip byte-identical remote values, including writes whose responses were
-lost. Every append also retries synchronization of earlier entries.
+lost. The first append, and an append after a replication failure or an
+external local-file change, reconciles the complete history. Between these
+reconciliations, appends verify the previous remote tip and replicate only
+the new entry, using at most three remote reads per append.
 Conflicting remote values and a corrupt local chain are rejected rather
 than overwritten. A remote entry immediately beyond the local tip is
 treated as possible truncation; restore the original local file before
@@ -123,8 +126,11 @@ namespace must share that path and connection settings; separate machines
 or independent local files must use distinct namespaces. This store does
 not provide distributed writer coordination or remote-only restoration.
 
-Synchronization validates and compares the whole local history, so its
-cost grows with the ledger. It is synchronous and performs no background
+Explicit `sync()` always validates and compares the whole local history,
+so its cost grows with the ledger. Routine incremental appends do not scan
+the entire history. Call `sync()` periodically to detect revisions to older
+remote keys; checking the current tip alone cannot detect those revisions.
+Both paths are synchronous and perform no background
 retries. If used in an async application, run storage operations off the
 event-loop thread. Neither this adapter nor immudb proofs encrypt payloads
 or prevent a privileged database user from making later key revisions;

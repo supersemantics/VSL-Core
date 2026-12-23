@@ -60,6 +60,18 @@ def test_reference_adapter_invariant_violation_is_specific_type():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("value", ["false", 1, None, {}])
+def test_reference_adapter_rejects_non_boolean_rules(value):
+    async def invalid_rule(_):
+        return value
+
+    gate = PlainPythonReferenceAdapter().compile_invariant(
+        Invariant(name="invalid-result", description="d", rule=invalid_rule)
+    )
+    with pytest.raises(TypeError, match="must return a bool"):
+        asyncio.run(gate({}))
+
+
 def test_reference_adapter_gate_reusable_no_state_leak():
     async def conditional_monitor(candidate_input):
         return GammaEstimate(gamma_hat=5.0 if candidate_input == "good" else 0.1)

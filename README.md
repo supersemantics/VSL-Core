@@ -134,6 +134,17 @@ It is computed, not declared. `ledger.enforcement(decision_id)` reads the order 
 it for every decision. A gate that runs after the action, or only logs, reads `AFTER_ACTION`
 however it is configured.
 
+Gate decisions cover only actions with the same `identity_key` and `instance_id`.
+Use the same instance ID (including `None`) on a gate and its action. A sender's
+approval does not cover the receiver's action after a handover, even when both
+agents use the same gate name and decision ID.
+
+Invariant rules must return actual booleans: a string such as `"false"`, an integer,
+or `None` raises `TypeError` in spec execution and the reference adapter.
+Gamma scores and estimation-error bounds must be finite numbers, error bounds
+must be nonnegative, and Gamma thresholds must be finite and greater than 1.
+Invalid values raise `ValueError` rather than producing a misleading approval.
+
 vsl-core does not calculate F2. F2 can't be declared: it has to be measured from how the model behaves at the guarded call. That measurement is part of Super Semantics' paid offering.
 
 **Upgrading from 0.3.x.** Constructs no longer take `assurance_basis`. Passing one raises a
@@ -259,6 +270,11 @@ If you never call `ledger.write*` anywhere in your agent, you get real, working 
 - A fixed `2.0`-or-`0.0` return is a pass/fail encoding, not a measurement. Say so in a comment; for a rule that must never be broken, use an `Invariant` instead of a large threshold.
 - Use `ROBUST_GAMMA_HIGH_STAKES_THRESHOLD` (1.2) for payments, medical and legal actions; never set a threshold at or below 1.0.
 - Record each decision with `write_gate_decision()` (see "The ledger doesn't write itself" above) if you want to track how a gate's scores move over time. vsl-core keeps no history of its own.
+
+Cluster keys now use an unambiguous canonical JSON encoding and the
+`cluster-v2-` prefix. Derived values change even for existing constituent sets.
+Recompute configured cluster keys when upgrading; retain old values on historical
+ledger entries rather than rewriting the audit chain.
 
 ### Drift has no dedicated type, by design
 

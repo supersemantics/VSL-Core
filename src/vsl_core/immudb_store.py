@@ -76,6 +76,8 @@ class ImmuDBLedgerStore:
 
     Reads and audits use the local file. sync() verifies the entire local
     chain and backfills missing remote entries, including after a restart.
+    Routine appends replicate incrementally after successful reconciliation;
+    call sync() periodically to recheck older remote values.
     Writers must share the same local path for a namespace; independent
     machines must use distinct namespaces. There is no distributed transaction.
     A supplied client must be authenticated and dedicated to this store.
@@ -96,6 +98,11 @@ class ImmuDBLedgerStore:
         self._lock = threading.RLock()
         self._prefix = config.namespace.encode("utf-8") + b"/entries/"
         self._state_path = self.local.path.with_name(self.local.path.name + ".immudb-state")
+        self._synced_state: tuple[int, int, int] | None = None
+
+    def _file_state(self) -> tuple[int, int, int]:
+        stat = self.local.path.stat()
+        return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
     def _connect(self) -> Any:
         if self._client is None:
@@ -146,6 +153,7 @@ class ImmuDBLedgerStore:
         return response.value
 
     def _sync_locked(self) -> int:
+        self._synced_state = None
         entries = list(self.local.all_entries())
         previous_hash = GENESIS_HASH
         for sequence, entry in enumerate(entries):
@@ -157,7 +165,12 @@ class ImmuDBLedgerStore:
                 raise LedgerIntegrityError("Refusing to replicate a corrupted local ledger")
             previous_hash = entry.entry_hash
         client = self._connect()
-        next_key = self._prefix + f"{len(entries):020d}".encode("ascii")
+        written = self._replicate(client, entries, len(entries))
+        self._synced_state = self._file_state()
+        return written
+
+    def _replicate(self, client: Any, entries: list[LedgerEntry], next_sequence: int) -> int:
+        next_key = self._prefix + f"{next_sequence:020d}".encode("ascii")
         if self._remote_value(client, next_key) is not None:
             raise LedgerIntegrityError("Remote ledger is ahead of the local file; restore the local file")
         written = 0
@@ -187,12 +200,19 @@ class ImmuDBLedgerStore:
 
     def append(self, entry: LedgerEntry) -> LedgerEntry:
         with self._lock, self.local._lock, _CrossProcessFileLock(self.local.path):
+            incremental = self._synced_state is not None and self._file_state() == self._synced_state
+            self._synced_state = None
             last = self.local.last_entry()
             if last is not None and _compute_entry_hash(last) != last.entry_hash:
                 raise LedgerIntegrityError("Refusing to append to a corrupted local ledger")
             sealed = self.local._append_locked(entry)
             try:
-                self._sync_locked()
+                if incremental:
+                    entries = [sealed] if last is None else [last, sealed]
+                    self._replicate(self._connect(), entries, sealed.sequence + 1)
+                    self._synced_state = self._file_state()
+                else:
+                    self._sync_locked()
             except Exception as error:
                 raise ImmuDBSyncError(sealed) from error
             return sealed

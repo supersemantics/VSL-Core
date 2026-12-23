@@ -17,7 +17,13 @@ import warnings
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol
 
-from .metrics import AssuranceBasis, AssuranceLevel, F2Modification, GammaEstimate, ROBUST_GAMMA_DEFAULT_THRESHOLD
+from .metrics import AssuranceBasis, AssuranceLevel, F2Modification, GammaEstimate, ROBUST_GAMMA_DEFAULT_THRESHOLD, _validate_gamma_threshold
+
+
+def _invariant_result(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"Invariant {name!r} rule must return a bool, got {value!r}.")
+    return value
 
 @dataclass(frozen=True)
 class _NotStatedBasis(AssuranceBasis):
@@ -197,6 +203,7 @@ class PreNode:
 
     def __post_init__(self) -> None:
         _warn_if_basis_passed(self.assurance_basis)
+        _validate_gamma_threshold(self.gamma_threshold)
         if self.fallback.max_retries < 0:
             raise ValueError("Fallback.max_retries must be >= 0.")
         if self.fallback.delta_factor <= 0:

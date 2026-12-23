@@ -6,6 +6,7 @@ SDK dependency of any kind.
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -24,6 +25,11 @@ ROBUST_GAMMA_DEFAULT_THRESHOLD: float = 1.1
 # The source spec's stated recommendation for high-stakes deployments
 # (delta = 0.2).
 ROBUST_GAMMA_HIGH_STAKES_THRESHOLD: float = 1.2
+
+
+def _validate_gamma_threshold(threshold: float) -> None:
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or threshold <= 1:
+        raise ValueError("Gamma threshold must be finite and greater than 1.")
 
 
 class AssuranceLevel(str, Enum):
@@ -132,6 +138,14 @@ class GammaEstimate:
     energy_gap_estimate: float | None = None
     measured_at: float = field(default_factory=time.time)
 
+    def __post_init__(self) -> None:
+        for name in ("gamma_hat", "delta_estimation_error"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"{name} must be a finite number.")
+        if self.delta_estimation_error < 0:
+            raise ValueError("delta_estimation_error must be nonnegative.")
+
     def robust_gamma(self) -> float:
         """Gamma* = Gamma_hat * (1 / (1 + delta)), the worst-case Gamma
         after accounting for estimation error in the energy gap.
@@ -146,6 +160,7 @@ class GammaEstimate:
         includes, so this is the larger of that allowance and the monitor's
         own declared delta_estimation_error.
         """
+        _validate_gamma_threshold(threshold)
         return max(threshold, 1.0 + self.delta_estimation_error)
 
     def sufficient(self, threshold: float = ROBUST_GAMMA_DEFAULT_THRESHOLD) -> bool:

@@ -93,6 +93,39 @@ def test_other_decisions_do_not_interfere():
     assert ledger.enforcement("d2") == Enforcement.AFTER_ACTION
 
 
+@pytest.mark.parametrize("different_scope", [{"identity_key": "other-agent"}, {"instance_id": "other-run"}])
+def test_another_scope_cannot_overwrite_a_deny(different_scope):
+    ledger = VerbaLedger()
+    scope = {"identity_key": "refund-agent", "instance_id": "run"}
+    ledger.write_gate_decision(**scope, primitive_name="cap", allowed=False, decision_id="shared")
+    ledger.write_gate_decision(**{**scope, **different_scope}, primitive_name="cap",
+                               allowed=True, decision_id="shared")
+    assert ledger.enforcement("shared") == Enforcement.BEFORE_ACTION
+    ledger.write_action(**scope, action_name="refund", decision_id="shared")
+    assert ledger.enforcement("shared") == Enforcement.AFTER_ACTION
+
+
+def test_handover_does_not_substitute_for_the_receivers_gate():
+    ledger = VerbaLedger()
+    ledger.write_gate_decision(identity_key="sender", primitive_name="cap", allowed=True, decision_id="shared")
+    handover = ledger.write_handover(identity_key="sender", to_identity_key="receiver",
+                                     decision_id="shared", reason="delegate")
+    ledger.write_action(identity_key="receiver", action_name="refund", decision_id="shared",
+                         caused_by=handover.entry_id)
+    assert ledger.enforcement("shared") == Enforcement.AFTER_ACTION
+
+
+def test_handover_with_both_agents_gated_is_before_action():
+    ledger = VerbaLedger()
+    ledger.write_gate_decision(identity_key="sender", primitive_name="cap", allowed=True, decision_id="shared")
+    handover = ledger.write_handover(identity_key="sender", to_identity_key="receiver",
+                                     decision_id="shared", reason="delegate")
+    ledger.write_gate_decision(identity_key="receiver", primitive_name="cap", allowed=True,
+                               decision_id="shared", caused_by=handover.entry_id)
+    ledger.write_action(identity_key="receiver", action_name="refund", decision_id="shared")
+    assert ledger.enforcement("shared") == Enforcement.BEFORE_ACTION
+
+
 def test_enforcement_by_decision():
     ledger = VerbaLedger()
     _gate(ledger, "ok", True)

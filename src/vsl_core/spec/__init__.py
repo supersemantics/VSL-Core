@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 import re
 from dataclasses import dataclass, field, replace
 from importlib import resources
@@ -51,6 +52,7 @@ from ..constructs import (
     Invariant,
     PreNode,
     TerminalState,
+    _invariant_result,
 )
 from ..exceptions import AutomationDeniedException, InvariantViolation, VSLError
 from ..governance import GovernanceAuthority, Specification
@@ -793,8 +795,40 @@ def check_spec(source: str | Path | Mapping[str, Any]) -> list[Finding]:
     is complete and consistent; it does not mean the rules are right for the
     business, which only the people who own them can say."""
     data = load_spec(source)
+    structural = list(_structure_findings(data, schema(), ""))
+    if structural:
+        return structural
     order = {"error": 0, "todo": 1, "warning": 2}
     return sorted(_Checker(data).run(), key=lambda f: order[f.level])
+
+
+def _structure_findings(value: Any, node: Mapping[str, Any], path: str):
+    expected = node.get("type")
+    choices = node.get("enum", [option.get("const") for option in node.get("oneOf", [])])
+    if expected is None and choices and all(isinstance(choice, str) for choice in choices):
+        expected = "string"
+    types = {"object": Mapping, "array": list, "string": str, "boolean": bool,
+             "number": (int, float), "integer": int}
+    if expected in types:
+        valid = isinstance(value, types[expected])
+        if expected in ("number", "integer"):
+            valid = valid and not isinstance(value, bool)
+            if _is_todo(value):
+                return
+        if not valid:
+            yield Finding("error", path, f"must be {expected}.")
+            return
+        if expected in ("number", "integer") and not math.isfinite(value):
+            yield Finding("error", path, "must be a finite number.")
+            return
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            if key in node.get("properties", {}):
+                yield from _structure_findings(child, node["properties"][key],
+                                               f"{path}.{key}" if path else str(key))
+    elif isinstance(value, list) and "items" in node:
+        for i, child in enumerate(value):
+            yield from _structure_findings(child, node["items"], f"{path}[{i}]")
 
 
 # ---------------------------------------------------------------------------
@@ -900,7 +934,7 @@ class BuiltSpec:
             inner_rule = gate.rule
 
             async def rule(candidate: Any) -> bool:
-                holds = bool(await inner_rule(candidate))
+                holds = _invariant_result(await inner_rule(candidate), gate.name)
                 current_ledger().write_gate_decision(
                     identity_key=identity, primitive_name=gate.name, allowed=holds,
                     decision_id=resolve(decision_id, candidate), instance_id=resolve(instance_id, candidate),
@@ -954,7 +988,7 @@ class BuiltSpec:
         records: list[LedgerEntry] = []
         for gate in self.gates_for(decision_point):
             if isinstance(gate, Invariant):
-                allowed = bool(await gate.rule(candidate_input))
+                allowed = _invariant_result(await gate.rule(candidate_input), gate.name)
                 record = ledger.write_gate_decision(
                     identity_key=identity, primitive_name=gate.name, allowed=allowed,
                     decision_id=decision_id, instance_id=instance_id, caused_by=caused_by,

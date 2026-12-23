@@ -42,6 +42,12 @@ def test_cluster_key_differs_for_different_constituents():
     assert key_ab.value != key_ac.value
 
 
+def test_cluster_key_encoding_cannot_confuse_embedded_separators():
+    first = ClusterKey.from_constituents((IdentityKey("a|b"), IdentityKey("c")))
+    second = ClusterKey.from_constituents((IdentityKey("a"), IdentityKey("b|c")))
+    assert first.value != second.value
+
+
 def test_instance_new_mints_fresh_identity_key():
     instance = Instance.new()
     assert instance.instance_id

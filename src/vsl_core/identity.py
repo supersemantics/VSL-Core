@@ -7,6 +7,7 @@ Stdlib only.
 from __future__ import annotations
 
 import hashlib
+import json
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -55,8 +56,9 @@ class ClusterKey:
         they were supplied in.
         """
         sorted_values = sorted(k.value for k in constituent_keys)
-        digest = hashlib.sha256("|".join(sorted_values).encode("utf-8")).hexdigest()
-        return cls(value=f"cluster-{digest[:16]}", constituent_keys=tuple(constituent_keys))
+        canonical = json.dumps(sorted_values, ensure_ascii=True, separators=(",", ":"))
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return cls(value=f"cluster-v2-{digest[:16]}", constituent_keys=tuple(constituent_keys))
 
 
 @dataclass(frozen=True)

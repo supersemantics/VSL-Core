@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..constructs import Invariant, PreNode
+from ..constructs import Invariant, PreNode, _invariant_result
 from ..exceptions import AutomationDeniedException, InvariantViolation
 from .protocol import CompiledGate
 
@@ -29,7 +29,7 @@ class PlainPythonReferenceAdapter:
 
     def compile_invariant(self, invariant: Invariant) -> CompiledGate:
         async def gate(candidate_input: Any) -> None:
-            holds = await invariant.rule(candidate_input)
+            holds = _invariant_result(await invariant.rule(candidate_input), invariant.name)
             if not holds:
                 reason = f"Invariant '{invariant.name}' violated"
                 terminal_state_name = invariant.on_violation.name if invariant.on_violation is not None else None
