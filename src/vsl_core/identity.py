@@ -7,7 +7,6 @@ Stdlib only.
 from __future__ import annotations
 
 import hashlib
-import json
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -63,16 +62,21 @@ class ClusterKey:
             raise ValueError("ClusterKey constituent identities must be non-empty strings.")
         if len(set(values)) != len(values):
             raise ValueError("ClusterKey constituent identities must be unique.")
-        canonical = json.dumps(sorted(values), ensure_ascii=True, separators=(",", ":"))
-        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        return f"cluster-v2-{digest[:16]}"
+        prefix, parts = "cluster", sorted(values)
+        if any("|" in value for value in parts):
+            # Joined with "|", "a|b" + "c" would read the same as "a" + "b|c".
+            # Give each part its length, and the key its own prefix.
+            prefix, parts = "cluster-v2", [f"{len(value.encode('utf-8'))}:{value}" for value in parts]
+        return f"{prefix}-{hashlib.sha256('|'.join(parts).encode('utf-8')).hexdigest()[:16]}"
 
     @classmethod
     def from_constituents(cls, constituent_keys: tuple[IdentityKey, ...]) -> "ClusterKey":
         """Derive a stable composite value from a deterministic hash of
         the sorted constituent key values, so the same set of constituents
         always produces the same ClusterKey.value regardless of the order
-        they were supplied in.
+        they were supplied in. The value is the same as in every earlier
+        version, and in the JavaScript and .NET packages. Only identities
+        that contain "|" get a new form (`cluster-v2-`).
         """
         members = tuple(constituent_keys)
         return cls(value=cls._value_for(members), constituent_keys=members)

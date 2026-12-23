@@ -7,6 +7,7 @@ SDK dependency of any kind.
 from __future__ import annotations
 
 import math
+import numbers
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -147,8 +148,11 @@ class GammaEstimate:
     def __post_init__(self) -> None:
         for name in ("gamma_hat", "delta_estimation_error"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
+            if isinstance(value, bool) or not isinstance(value, numbers.Real):
                 raise ValueError(f"{name} must be a number.")
+            if type(value) not in (int, float):         # e.g. a NumPy number: keep a plain one
+                value = float(value)
+                object.__setattr__(self, name, value)
             if name == "gamma_hat":
                 if math.isnan(value) or value == -math.inf:
                     raise ValueError("gamma_hat must be finite or positive infinity.")
@@ -185,7 +189,7 @@ class GammaEstimate:
         directly by PlainPythonReferenceAdapter.compile_pre_node and by
         any other adapter's compiled gate.
         """
-        return self.gamma_hat > self.required_gamma_hat(threshold)
+        return bool(self.gamma_hat > self.required_gamma_hat(threshold))
 
 
 @dataclass(frozen=True)

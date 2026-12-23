@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Any, Awaitable, Callable
 
+from ._checks import require_bool
 from .constructs import DriftMonitor, Fallback, FormationLayerIntervention, Invariant, _invariant_result
 from .identity import ClusterKey, IdentityKey
 from .metrics import GammaEstimate, ROBUST_GAMMA_DEFAULT_THRESHOLD, _validate_gamma_threshold
@@ -189,9 +190,7 @@ class Cluster:
             invariants.append(ClusterInvariantResult(inv.name, holds))
         states = []
         for state, detector in detectors:
-            detected = await detector(aggregate_state)
-            if not isinstance(detected, bool):
-                raise TypeError(f"Cluster inadmissible state {state.name!r} detector must return a bool.")
+            detected = require_bool(await detector(aggregate_state), f"Cluster inadmissible state {state.name!r} detector")
             states.append(ClusterStateResult(state.name, detected))
         return ClusterEvaluation(
             cluster_key=self.cluster_key.value,

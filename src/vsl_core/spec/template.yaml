@@ -295,7 +295,7 @@ clusters: []
 #  - name: refunds-desk
 #    constituents: [refund-agent, goodwill-agent]
 #    membership_revision: 1  # increment when membership changes
-#    # predecessor_cluster_key: cluster-v2-...  # required after revision 1
+#    # predecessor_cluster_key: cluster-...  # required after revision 1
 #    cluster_pre_nodes:
 #      - name: daily-refund-total
 #        trigger_description: "all refunds today exceed the daily budget"

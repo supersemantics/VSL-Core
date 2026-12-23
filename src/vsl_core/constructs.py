@@ -17,13 +17,12 @@ import warnings
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol
 
+from ._checks import require_bool
 from .metrics import AssuranceBasis, AssuranceLevel, F2Modification, GammaEstimate, ROBUST_GAMMA_DEFAULT_THRESHOLD, _validate_gamma_threshold
 
 
 def _invariant_result(value: Any, name: str) -> bool:
-    if not isinstance(value, bool):
-        raise TypeError(f"Invariant {name!r} rule must return a bool, got {value!r}.")
-    return value
+    return require_bool(value, f"Invariant {name!r} rule")
 
 @dataclass(frozen=True)
 class _NotStatedBasis(AssuranceBasis):

@@ -105,6 +105,28 @@ def test_another_scope_cannot_overwrite_a_deny(different_scope):
     assert ledger.enforcement("shared") == Enforcement.AFTER_ACTION
 
 
+def test_a_restart_between_the_check_and_the_action_keeps_the_check():
+    ledger = VerbaLedger()
+    ledger.write_gate_decision(identity_key="a", instance_id="first", primitive_name="cap", allowed=True, decision_id="d")
+    ledger.write_action(identity_key="a", instance_id="second", action_name="refund", decision_id="d")
+    assert ledger.enforcement("d") == Enforcement.BEFORE_ACTION
+
+
+def test_a_restart_does_not_lose_a_deny():
+    ledger = VerbaLedger()
+    ledger.write_gate_decision(identity_key="a", instance_id="first", primitive_name="cap", allowed=False, decision_id="d")
+    ledger.write_action(identity_key="a", instance_id="second", action_name="refund", decision_id="d")
+    assert ledger.enforcement("d") == Enforcement.AFTER_ACTION
+
+
+def test_after_a_restart_the_new_instances_own_check_decides():
+    ledger = VerbaLedger()
+    for instance, allowed in (("first", True), ("second", False), ("first", True)):
+        ledger.write_gate_decision(identity_key="a", instance_id=instance, primitive_name="cap", allowed=allowed, decision_id="d")
+    ledger.write_action(identity_key="a", instance_id="second", action_name="refund", decision_id="d")
+    assert ledger.enforcement("d") == Enforcement.AFTER_ACTION
+
+
 def test_handover_does_not_substitute_for_the_receivers_gate():
     ledger = VerbaLedger()
     ledger.write_gate_decision(identity_key="sender", primitive_name="cap", allowed=True, decision_id="shared")

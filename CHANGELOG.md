@@ -2,7 +2,36 @@
 
 What changed in each release, and why. Newest first.
 
-## Unreleased
+## 0.6.0 (not yet released): cluster governance and stricter gates
+
+### Upgrading from 0.5
+
+- An Invariant rule must return a boolean. `"false"`, `0` and `None` raise `TypeError`
+  instead of being read as pass or fail. NumPy's `True` and `False` are accepted.
+- A Gamma threshold must be finite and greater than 1, and a Gamma score can't be NaN
+  or negative infinity. These raise `ValueError`.
+- A Cluster needs at least two different constituents, and its key must match exactly those.
+- `enforcement()` no longer lets one agent's gate cover another agent's action.
+- Ledger entries are written as schema `1.1`. Older entries still load and verify.
+- Cluster keys stay the same, unless an identity in the Cluster contains `|`.
+
+### Fixed: gates and actions belong to one agent
+
+`enforcement()` matches a gate to an action by `identity_key`, so a sender's approval
+doesn't cover the receiver's action after a handover. An agent that restarts between the
+check and the action keeps its identity, so its earlier check still counts. If the acting
+instance recorded the gate itself, that record decides.
+
+### Fixed: two Clusters could share a key
+
+Identities `a|b` and `c` gave the same key as `a` and `b|c`. A Cluster with an identity
+that contains `|` now gets a key starting `cluster-v2-`. Every other key is unchanged, and
+still equal to the one from the JavaScript and .NET packages.
+
+### Added: `require_bool`
+
+The check behind Invariant rules, for adapters to share. NumPy numbers are accepted in
+`GammaEstimate` too, and kept as plain Python numbers.
 
 ### Fixed: unbounded Gamma compatibility
 
@@ -16,7 +45,7 @@ New gate-decision payloads encode positive-infinite `gamma_hat` and
 Finite values remain numbers. Historical entries retain their original
 schema, payload and hashes; no ledger migration or rewriting is performed.
 Consumers of the two score fields must recognize the string marker.
-Package versions, dependency ranges and the finite-score Gamma rule are unchanged.
+The finite-score Gamma rule is unchanged.
 
 ### Added: Python cluster specification generation
 
@@ -78,7 +107,7 @@ for specs using them is supported for Python only.
 ### Changed: cluster membership snapshots
 
 Clusters now require at least two unique, non-empty member identities and a
-valid key derived from exactly those members. Existing clusters whose keys
+valid key derived from exactly those members. Existing Clusters whose keys
 include extra members, or whose keys were constructed with an arbitrary value,
 must be corrected. Adding or removing a member returns an immutable snapshot
 with a new membership revision and predecessor key. `require_constituent()`

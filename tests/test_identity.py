@@ -46,6 +46,12 @@ def test_cluster_key_encoding_cannot_confuse_embedded_separators():
     first = ClusterKey.from_constituents((IdentityKey("a|b"), IdentityKey("c")))
     second = ClusterKey.from_constituents((IdentityKey("a"), IdentityKey("b|c")))
     assert first.value != second.value
+    assert (first.value, second.value) == ("cluster-v2-fa3a2ec64a83eb36", "cluster-v2-82030371f00b7bed")
+
+
+def test_cluster_keys_have_not_changed_since_0_5():
+    keys = tuple(IdentityKey(v) for v in ("b", "a"))
+    assert ClusterKey.from_constituents(keys).value == "cluster-0eab8a0a3380abf4"
 
 
 @pytest.mark.parametrize("members", [

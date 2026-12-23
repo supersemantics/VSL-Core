@@ -598,13 +598,12 @@ def _judge_enforcement(records: list[LedgerEntry], primitive_name: str | None) -
         return Enforcement.BEFORE_ACTION if not all(latest.values()) else Enforcement.NOT_OBSERVED
     for action in actions:
         action_gates: dict[str, bool] = {}
-        for g in gates:
-            if (
-                g.sequence < action.sequence
-                and g.identity_key == action.identity_key
-                and g.instance_id == action.instance_id
-            ):
-                action_gates[g.payload[PRIMITIVE_NAME_KEY]] = g.payload[GATE_ALLOWED_KEY]
+        before = [g for g in gates if g.sequence < action.sequence and g.identity_key == action.identity_key]
+        # The same agent's earlier instances count, so a restart between the
+        # check and the action is not mistaken for a missing check. The acting
+        # instance's own record of a gate comes last, so it always wins.
+        for g in sorted(before, key=lambda g: g.instance_id == action.instance_id):
+            action_gates[g.payload[PRIMITIVE_NAME_KEY]] = g.payload[GATE_ALLOWED_KEY]
         if not action_gates or not all(action_gates.values()):
             return Enforcement.AFTER_ACTION
     return Enforcement.BEFORE_ACTION
@@ -908,9 +907,11 @@ class VerbaLedger:
         Gate records are write_gate_decision() entries and action records
         are write_action() entries, both under `decision_id`. Pass
         `primitive_name` to judge one gate only. For each action record:
-        every gate for the same identity and instance with a record before
-        it must have allowed in its most recent record, and at least one
-        such gate record must come first.
+        every gate the same identity recorded before it must have allowed in
+        its most recent record, and at least one such record must come first.
+        Another agent's gates never count. A gate the acting instance recorded
+        itself is judged by that record; otherwise an earlier instance's
+        record counts, because an agent that restarts keeps its identity.
         """
         records = [e for e in self.store.all_entries() if e.decision_id == decision_id]
         return _judge_enforcement(records, primitive_name)

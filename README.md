@@ -134,13 +134,16 @@ It is computed, not declared. `ledger.enforcement(decision_id)` reads the order 
 it for every decision. A gate that runs after the action, or only logs, reads `AFTER_ACTION`
 however it is configured.
 
-Gate decisions cover only actions with the same `identity_key` and `instance_id`.
-Use the same instance ID (including `None`) on a gate and its action. A sender's
-approval does not cover the receiver's action after a handover, even when both
-agents use the same gate name and decision ID.
+Gate decisions cover only actions with the same `identity_key`. A sender's approval
+does not cover the receiver's action after a handover, even when both agents use the
+same gate name and decision ID. An agent that restarts between the check and the
+action keeps its identity, so its earlier check still counts. If the new instance
+checks the same gate again, its own answer is the one that counts.
 
 Invariant rules must return actual booleans: a string such as `"false"`, an integer,
-or `None` raises `TypeError` in spec execution and the reference adapter.
+or `None` raises `TypeError` in spec execution and the reference adapter. NumPy's
+`True` and `False` are accepted. Adapters can apply the same check with
+`vsl_core.require_bool(value, "what returned it")`.
 Gamma scores must be finite numbers or positive infinity for genuinely unbounded
 headroom. NaN and negative infinity are invalid. Estimation-error bounds must be
 finite and nonnegative, and Gamma thresholds must be finite and greater than 1.
@@ -287,10 +290,10 @@ If you never call `ledger.write*` anywhere in your agent, you get real, working 
 - Use `ROBUST_GAMMA_HIGH_STAKES_THRESHOLD` (1.2) for payments, medical and legal actions; never set a threshold at or below 1.0.
 - Record each decision with `write_gate_decision()` (see "The ledger doesn't write itself" above) if you want to track how a gate's scores move over time. vsl-core keeps no history of its own.
 
-Cluster keys now use an unambiguous canonical JSON encoding and the
-`cluster-v2-` prefix. Derived values change even for existing constituent sets.
-Recompute configured cluster keys when upgrading; retain old values on historical
-ledger entries rather than rewriting the audit chain.
+A Cluster key is derived from its constituents' identity keys, and is the same in the
+Python, JavaScript and .NET packages. Existing keys don't change. Only a Cluster with
+an identity that contains `|` gets a new key, starting `cluster-v2-`, because the old
+form could give two different Clusters the same key.
 
 ### Drift has no dedicated type, by design
 

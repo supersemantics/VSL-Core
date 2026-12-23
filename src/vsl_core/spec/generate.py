@@ -236,6 +236,8 @@ import importlib
 
 import pytest
 
+from vsl_core import require_bool
+
 try:  # inside a package (the output folder has __init__.py)
     from .governance_generated import EXAMPLES, load
 except ImportError:  # a plain folder of modules
@@ -258,8 +260,7 @@ def candidate(gate, given):
 def test_acceptance_example(example):
     name = example["gate"]
     if name in GOVERNANCE.invariants:
-        allowed = asyncio.run(GOVERNANCE.invariants[name].rule(candidate(name, example["given"])))
-        assert isinstance(allowed, bool), f"{{name}}: the rule must return True or False, got {{allowed!r}}"
+        allowed = require_bool(asyncio.run(GOVERNANCE.invariants[name].rule(candidate(name, example["given"]))), name)
     else:
         gate = GOVERNANCE.pre_nodes[name]
         estimate = asyncio.run(gate.monitor(candidate(name, example["given"])))
@@ -299,8 +300,7 @@ def test_cluster_acceptance_example(example):
         allowed = estimate.sufficient(node.gamma_threshold)
     else:
         inadmissible = cluster.cluster_inadmissible_states[example["rule_index"]]
-        detected = asyncio.run(inadmissible.detector(state))
-        assert isinstance(detected, bool), f"{inadmissible.name}: detector must return a bool"
+        detected = require_bool(asyncio.run(inadmissible.detector(state)), inadmissible.name)
         allowed = not detected
     assert allowed is (example["expect"] == "allow"), f"{example['rule']}: {example['note']}"
 

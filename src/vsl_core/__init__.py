@@ -11,6 +11,7 @@ this vocabulary into a specific agent framework are separate packages
 contract those adapters must satisfy.
 """
 
+from ._checks import require_bool
 from .cluster import (
     Cluster,
     ClusterEvaluation,
@@ -104,7 +105,7 @@ from .metrics import (
 )
 from .rules_version import ASSURANCE_RULES_VERSION
 
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 
 __all__ = [
     "__version__",
@@ -119,6 +120,7 @@ __all__ = [
     "FormationLayerIntervention",
     "register_invariant",
     "registered_invariants",
+    "require_bool",
     # cluster
     "Cluster",
     "ClusterEvaluation",
