@@ -2,7 +2,7 @@
 
 What changed in each release, and why. Newest first.
 
-## 0.6.0 (not yet released): cluster governance and stricter gates
+## 0.6.0 (2026-12-24, tag `v0.6.0`): cluster governance and stricter gates
 
 ### Upgrading from 0.5
 
